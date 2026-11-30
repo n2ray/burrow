@@ -1,9 +1,12 @@
 /* A supplied descriptor identifies a guest-owned shared page across different
  * virtual addresses. Check the futex queue, not just the contents of the page. */
 #define _GNU_SOURCE
+#include "held-mapping.h"
 #include <assert.h>
+#include <sys/stat.h>
 #include <errno.h>
 #include <linux/futex.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -46,7 +49,9 @@ static void trial(int queued) {
     pid_t owner=fork(); assert(owner>=0);
     if(!owner) {
         close(sock[0]);
-        int fd=memfd_create("burrow-test-only",MFD_CLOEXEC); assert(fd>=0 && !ftruncate(fd,4096));
+        int fd=memfd_create("burrow-test-only",MFD_CLOEXEC|MFD_ALLOW_SEALING);
+        assert(fd>=0 && !ftruncate(fd,4096));
+        assert(!fcntl(fd,F_ADD_SEALS,F_SEAL_GROW|F_SEAL_SHRINK|F_SEAL_SEAL));
         struct page *p=mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0); assert(p!=MAP_FAILED);
         p->payload=7; atomic_store(&p->word,(unsigned)getpid());
         descriptor(sock[1],&fd,1); for(;;) pause();
@@ -72,10 +77,24 @@ static void trial(int queued) {
     }
     assert(!kill(owner,SIGKILL) && waitpid(owner,&status,0)==owner);
     assert(WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
-    unsigned w=atomic_load(&p->word); assert((w&FUTEX_TID_MASK)==(unsigned)owner);
-    assert(atomic_compare_exchange_strong(&p->word,&w,(w&FUTEX_WAITERS)|FUTEX_OWNER_DIED));
+    struct stat st; assert(!fstat(fd,&st));
+    int seals=fcntl(fd,F_GET_SEALS);
+    assert(S_ISREG(st.st_mode) && st.st_size==4096 && seals>=0);
+    assert((seals & (F_SEAL_GROW|F_SEAL_SHRINK))==(F_SEAL_GROW|F_SEAL_SHRINK));
+    struct held_mapping live={.object=st.st_ino,.generation=2,.guest_start=0x10000,.size=4096,.alias=p};
+    struct mapped_lock lock={live.object,live.generation,live.guest_start};
+    struct mapped_lock bad[]={{lock.object,1,lock.address},{0,2,lock.address},
+                              {lock.object,2,lock.address-4},{lock.object,2,UINTPTR_MAX},
+                              {lock.object,2,lock.address+1},{lock.object,2,lock.address+4096}};
+    uint32_t *wake_word=NULL;
+    for(size_t i=0;i<sizeof bad/sizeof bad[0];i++)
+        assert(mark_held_owner(&live,&bad[i],owner,&wake_word)==RECOVERY_SKIP && !wake_word);
+    assert(mark_held_owner(&live,&lock,getpid(),&wake_word)==RECOVERY_SKIP && !wake_word);
+    assert((atomic_load(&p->word)&FUTEX_TID_MASK)==(unsigned)owner);
+    enum recovery_action action=mark_held_owner(&live,&lock,owner,&wake_word);
+    assert(action==(queued?RECOVERY_WAKE:RECOVERY_MARKED));
     if(queued) {
-        assert(syscall(SYS_futex,&p->word,FUTEX_WAKE,1,NULL,NULL,0)==1);
+        assert(syscall(SYS_futex,wake_word,FUTEX_WAKE,1,NULL,NULL,0)==1);
         assert(waitpid(waiter,&status,0)==waiter && WIFEXITED(status) && !WEXITSTATUS(status));
     } else repair(p);
     unsigned clean=0; assert(atomic_compare_exchange_strong(&p->word,&clean,(unsigned)getpid()));
