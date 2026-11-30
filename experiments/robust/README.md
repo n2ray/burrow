@@ -23,3 +23,11 @@ On the Xiaomi guest the two baseline cases timed out. The same executable with t
 The lock backing files must live on a local filesystem in a directory private to the experiment and shared among its participants. Each held mutex consumes a descriptor. Holding a lock across fork, asynchronous cancellation, aliases at different addresses in one thread, process-shared condition variables, non-default mutex types, and guest libc internal calls are outside this experiment. Keep this library out of the global preload configuration.
 
 The native Steam ARM64 public-beta client exited with status 139 on this device even with the library in its launch environment. Its log still reported that the futex robust list was uninitialized. The experiment is not a Steam runtime fix.
+
+## Direct Linux ABI control
+
+Build raw-owner.c with gcc -static -pthread -O2. Run the same binary with the argument thread and then kill. The owner publishes one lock from the test's shared mapping in a per-thread list. After confirmed owner death the survivor checks the futex owner-died bit, takes ownership, repairs a payload, releases and reacquires. This test checks state after death. A waiter already asleep in futex_wait is a separate test.
+
+On the Xiaomi, both registration and self-query returned ENOSYS in the ordinary Burrow guest in both cases. The same ELF in the ADB shell registered and queried successfully and observed owner death and reuse in both cases. A raw futex exposes FUTEX_OWNER_DIED; EOWNERDEAD is the higher-level pthread return value.
+
+Static inspection of the tested ARM64 steamclient.so shows a self-query via syscall followed by checks for a non-null head and the expected list-head size. The installed glibc also contains the corresponding registration syscall. No dynamic Steam trace was collected for this experiment. Burrow's supervisor reaps processes with wait4; at that point it cannot depend on the dead process's private thread list still being mapped. Remembering its address alone would not provide robust cleanup.
