@@ -1304,6 +1304,20 @@ static long beneath(long dirfd, const char* path, int follow, int no_symlinks) {
     }
 }
 
+long rename_as_root(const char* from, const char* to, long flags) {
+    long r = sys6(NR_renameat2, AT_FDCWD, (long) from, AT_FDCWD, (long) to, flags, 0);
+    if (r != -EACCES) return r;
+    /* Root renames out of and into read-only directories (dpkg's .dpkg-new into place). */
+    char from_dir[PATH_MAX], to_dir[PATH_MAX];
+    uint32_t from_mode, to_mode;
+    int from_unlocked = unlock_dir(from, from_dir, &from_mode);
+    int to_unlocked = unlock_dir(to, to_dir, &to_mode);
+    if (from_unlocked || to_unlocked) r = sys6(NR_renameat2, AT_FDCWD, (long) from, AT_FDCWD, (long) to, flags, 0);
+    if (to_unlocked) relock_dir(to_dir, to_mode);
+    if (from_unlocked) relock_dir(from_dir, from_mode);
+    return r;
+}
+
 static long emulate(long nr, const uint64_t* x) {
     long dirfd = (long) (int) x[0];
     const char* path = (const char*) x[1];
@@ -1314,10 +1328,16 @@ static long emulate(long nr, const uint64_t* x) {
          * refuses: say it is unsupported, so programs (Qt's QTemporaryFile,
          * glibc's tmpfile()) fall back to a named file. */
         if (flags & 020000000 /* __O_TMPFILE */) return -95 /* EOPNOTSUPP */;
-        long r = open_direct(dirfd, path, flags, (long) x[3]);
+        char guest[PATH_MAX], host[PATH_MAX];
+        if (!path) return -EFAULT;
+        if (!*path) return -ENOENT;
+        long r = guest_absolute(dirfd, path, guest);
+        if (r < 0) return r;
+        r = open_direct(guest, flags, (long) x[3]);
         if (r != -ELOOP && r != -EINVAL && r != -EACCES) return l2s_path_fd(r, flags);
         int follow = !(flags & O_NOFOLLOW) && (flags & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL);
-        ON_HOST(follow, l2s_path_fd(open_as_root(NR_openat, host, flags, flags, (long) x[3]), flags));
+        r = to_host(guest, follow, host, 0);
+        return r < 0 ? r : l2s_path_fd(open_as_root(NR_openat, host, flags, flags, (long) x[3]), flags);
     }
     case NR_openat2: {
         const struct open_how* how = (const struct open_how*) x[2];
@@ -1426,25 +1446,23 @@ static long emulate(long nr, const uint64_t* x) {
         char to[PATH_MAX];
         r = host_path((long) (int) x[2], (const char*) x[3], 0, to);
         if (r < 0) return r;
-        /* A faked hard link replaced: one link less. */
-        if ((r = l2s_unlinked(to)) < 0) return r;
         long flags = nr == NR_renameat ? 0 : (long) x[4];
-        r = sys6(NR_renameat2, AT_FDCWD, (long) from, AT_FDCWD, (long) to, flags, 0);
-        if (r != -EACCES) return r;
-        /* Root renames out of and into read-only directories (dpkg's .dpkg-new into place). */
-        char from_dir[PATH_MAX], to_dir[PATH_MAX];
-        uint32_t from_mode, to_mode;
-        int from_unlocked = unlock_dir(from, from_dir, &from_mode);
-        int to_unlocked = unlock_dir(to, to_dir, &to_mode);
-        if (from_unlocked || to_unlocked) r = sys6(NR_renameat2, AT_FDCWD, (long) from, AT_FDCWD, (long) to, flags, 0);
-        if (to_unlocked) relock_dir(to_dir, to_mode);
-        if (from_unlocked) relock_dir(from_dir, from_mode);
+        return l2s_rename(from, to, flags);
+    }
+    case NR_fchmodat:
+    case NR_fchmodat2: {
+        if (nr == NR_fchmodat2 && empty(path) && (x[3] & AT_EMPTY_PATH)) return sys(NR_fchmodat2, x[0], path, x[2], x[3]);
+        char host[PATH_MAX];
+        long r = host_path(dirfd, path, nr == NR_fchmodat || !(x[3] & AT_SYMLINK_NOFOLLOW), host);
+        if (r < 0) return r;
+        r = nr == NR_fchmodat ? sys(NR_fchmodat, AT_FDCWD, host, x[2], 0)
+                              : sys(NR_fchmodat2, AT_FDCWD, host, x[2], x[3] & ~AT_EMPTY_PATH);
+        /* Android refuses an app any mode change on its own pseudo-terminals. Root's chmod there (sshd's
+         * pty_setowner, 0620 for the tty group) succeeds, as chown does everywhere: sshd takes the
+         * failure as fatal and closes every interactive login. */
+        if ((r == -EACCES || r == -EPERM) && id(EUID) == 0 && starts_with(host, "/dev/pts/")) return 0;
         return r;
     }
-    case NR_fchmodat: ON_HOST(1, sys(NR_fchmodat, AT_FDCWD, host, x[2], 0));
-    case NR_fchmodat2:
-        if (empty(path) && (x[3] & AT_EMPTY_PATH)) return sys(NR_fchmodat2, x[0], path, x[2], x[3]);
-        ON_HOST(!(x[3] & AT_SYMLINK_NOFOLLOW), sys(NR_fchmodat2, AT_FDCWD, host, x[2], x[3] & ~AT_EMPTY_PATH));
     case NR_fchownat: return do_chown(dirfd, path, (long) x[4]);
     case NR_fchown: {
         struct kstat st;
