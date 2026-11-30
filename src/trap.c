@@ -1347,7 +1347,9 @@ static long emulate(long nr, const uint64_t* x) {
         if (r != -ELOOP && r != -EINVAL && r != -EACCES) return l2s_path_fd(r, flags);
         int follow = !(flags & O_NOFOLLOW) && (flags & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL);
         r = to_host(guest, follow, host, 0);
-        return r < 0 ? r : l2s_path_fd(open_as_root(NR_openat, host, flags, flags, (long) x[3]), flags);
+        if (r >= 0) r = l2s_path_fd(open_as_root(NR_openat, host, flags, flags, (long) x[3]), flags);
+        if (r == -EACCES && same(guest, "/proc/net/tcp")) return steam_tcp_open(guest, flags);
+        return r;
     }
     case NR_openat2: {
         const struct open_how* how = (const struct open_how*) x[2];

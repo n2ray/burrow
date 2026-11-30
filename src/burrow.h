@@ -289,6 +289,7 @@ long emulate_sysv(long nr, const uint64_t* x);
 /* procfs.c: the files of /proc that Android refuses, made up. */
 int proc_file(const char* host); /* its index, -1 if none */
 long proc_open(int which, long flags);
+long steam_tcp_open(const char* guest, long flags);
 void proc_rewind(long fd); /* lseek(fd, 0, SEEK_SET): a made-up file's content made again */
 int proc_maps(const char* host); /* 1 for /proc/<pid>/maps */
 long proc_maps_open(const char* host, long flags);
