@@ -267,6 +267,9 @@ long open_direct(const char* guest, long flags, long mode);
 /* trap.c */
 void install_handler(void);
 long install_filter(void);
+void managed_forget_all(void);
+void managed_page_size(unsigned long size);
+long managed_vm_call(long nr, const uint64_t *args);
 long emulate_execve(long dirfd, const char* path, char* const* argv, char* const* envp, long flags);
 
 /* Statistics (-s): Burrow's own steps, counted past the syscalls. */

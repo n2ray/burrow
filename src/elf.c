@@ -124,6 +124,7 @@ void load_and_run(long* sp) {
     uint64_t* a = auxv;
     for (; a[0] != AT_NULL; a += 2)
         if (a[0] == AT_PAGESZ) page_size = a[1];
+    managed_page_size(page_size);
     if (cfg.exec_fd >= 0) {
         /* AT_EXECFD for the x86 interpreter: the vectors move down into the
          * gap _start left below the stack, keeping its alignment. */

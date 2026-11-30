@@ -28,6 +28,7 @@ static const uint16_t trapped[] = {
     NR_execve, NR_renameat2, NR_execveat, NR_statx, NR_openat2, NR_faccessat2, NR_fchmodat2, NR_sendmsg,
     NR_sendto, NR_recvfrom, NR_getsockname, NR_getpeername, NR_shmget, NR_shmctl, NR_shmat, NR_shmdt, NR_chroot,
     NR_semget, NR_semctl, NR_semtimedop, NR_semop, NR_msgget, NR_msgctl, NR_msgrcv, NR_msgsnd,
+    NR_mmap, NR_munmap, 216 /* mremap */, 233 /* madvise */, NR_mprotect,
     NR_clone3, /* ENOSYS, as under Android: CLONE_CLEAR_SIGHAND would drop our handler */
     NR_mount, NR_umount2, NR_unshare,
     /* ENOSYS: the new mount API takes paths we would not translate (libglnx,
@@ -1322,6 +1323,7 @@ static long emulate(long nr, const uint64_t* x) {
     long dirfd = (long) (int) x[0];
     const char* path = (const char*) x[1];
     switch (nr) {
+    case NR_mmap: case NR_munmap: case 216: case 233: return managed_vm_call(nr,x);
     case NR_openat: {
         long flags = (long) x[2];
         /* An O_TMPFILE file gets its name from linkat(), which Android
@@ -1388,7 +1390,9 @@ static long emulate(long nr, const uint64_t* x) {
     case NR_mount: return do_mount((const char*) x[0], (const char*) x[1], (long) x[3]);
     case NR_umount2: return do_umount((const char*) x[0]);
     case NR_unshare: return do_unshare((long) x[0]);
-    case NR_mprotect: return do_mprotect(x);
+    case NR_mprotect:
+        if (x[2]==EXEC_STACK) { managed_forget_all(); return do_mprotect(x); }
+        return managed_vm_call(nr,x);
     case NR_mkdirat: ON_HOST(0, IN_LOCKED_DIR(host, sys(NR_mkdirat, AT_FDCWD, host, x[2], 0)));
     case NR_mknodat: ON_HOST(0, IN_LOCKED_DIR(host, sys(NR_mknodat, AT_FDCWD, host, x[2], x[3])));
     case NR_unlinkat: {
@@ -1504,6 +1508,8 @@ static long emulate(long nr, const uint64_t* x) {
     case NR_shmctl:
     case NR_shmat:
     case NR_shmdt:
+        if ((nr==NR_shmat && x[1]) || nr==NR_shmdt) managed_forget_all();
+        return emulate_sysv(nr,x);
     case NR_semget:
     case NR_semctl:
     case NR_semtimedop:
