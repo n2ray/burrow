@@ -56,7 +56,7 @@ enum {
     NR_socket = 198, NR_bind = 200, NR_connect = 203, NR_getsockname = 204, NR_getpeername = 205, NR_sendto = 206, NR_recvfrom = 207, NR_getsockopt = 209, NR_sendmsg = 211, NR_munmap = 215, NR_execve = 221, NR_mmap = 222, NR_mprotect = 226,
     NR_renameat2 = 276, NR_seccomp = 277, NR_execveat = 281, NR_statx = 291, NR_openat2 = 437,
     NR_clone3 = 435, NR_faccessat2 = 439, NR_fchmodat2 = 452, NR_process_vm_readv = 270,
-    NR_umount2 = 39, NR_mount = 40, NR_unshare = 97, NR_open_tree = 428, NR_move_mount = 429, NR_fsopen = 430,
+    NR_set_robust_list = 99, NR_get_robust_list = 100, NR_umount2 = 39, NR_mount = 40, NR_unshare = 97, NR_open_tree = 428, NR_move_mount = 429, NR_fsopen = 430,
     NR_fsconfig = 431, NR_fsmount = 432, NR_fspick = 433, NR_mount_setattr = 442,
     NR_shmget = 194, NR_shmctl = 195, NR_shmat = 196, NR_shmdt = 197, NR_msgget = 186, NR_msgctl = 187,
     NR_msgrcv = 188, NR_msgsnd = 189, NR_semget = 190, NR_semctl = 191, NR_semtimedop = 192, NR_semop = 193,
@@ -64,7 +64,7 @@ enum {
 
 enum {
     EPERM = 1, ENOENT = 2, ESRCH = 3, EINTR = 4, EIO = 5, E2BIG = 7, ENOEXEC = 8, EBADF = 9, ENOMEM = 12, EACCES = 13,
-    EFAULT = 14, EXDEV = 18, ENOTDIR = 20, EISDIR = 21, EINVAL = 22, ERANGE = 34, ENAMETOOLONG = 36, ENOSYS = 38,
+    EAGAIN = 11, EFAULT = 14, EXDEV = 18, ENOTDIR = 20, EISDIR = 21, EINVAL = 22, ERANGE = 34, ENAMETOOLONG = 36, ENOSYS = 38,
     ELOOP = 40,
 };
 
@@ -184,6 +184,8 @@ struct bind {
 enum { RUID, EUID, SUID, FSUID, RGID, EGID, SGID, FSGID, ID_COUNT };
 
 struct config {
+    uint64_t robust_socket_ino, robust_gate_ino;
+    int robust; /* opted-in session under the exit supervisor */
     char root[512]; /* the rootfs, a host path without symlinks */
     long root_length;
     char root_alias[512]; /* the same directory under /data/data (or /data/user/0) */
@@ -267,7 +269,11 @@ long open_direct(const char* guest, long flags, long mode);
 /* trap.c */
 void install_handler(void);
 long install_filter(void);
-void managed_forget_all(void);
+int robust_read(long tid, uintptr_t remote, void *local, size_t bytes);
+long robust_registration(long nr, const uint64_t *args);
+void robust_supervisor_exit(long tid);
+void managed_owner_died(long tid, uintptr_t node, uintptr_t word);
+int managed_forget_all(void);
 void managed_page_size(unsigned long size);
 long managed_vm_call(long nr, const uint64_t *args);
 long emulate_execve(long dirfd, const char* path, char* const* argv, char* const* envp, long flags);

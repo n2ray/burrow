@@ -29,6 +29,7 @@ static const uint16_t trapped[] = {
     NR_sendto, NR_recvfrom, NR_getsockname, NR_getpeername, NR_shmget, NR_shmctl, NR_shmat, NR_shmdt, NR_chroot,
     NR_semget, NR_semctl, NR_semtimedop, NR_semop, NR_msgget, NR_msgctl, NR_msgrcv, NR_msgsnd,
     NR_mmap, NR_munmap, 216 /* mremap */, 233 /* madvise */, NR_mprotect,
+    NR_set_robust_list, NR_get_robust_list,
     NR_clone3, /* ENOSYS, as under Android: CLONE_CLEAR_SIGHAND would drop our handler */
     NR_mount, NR_umount2, NR_unshare,
     /* ENOSYS: the new mount API takes paths we would not translate (libglnx,
@@ -286,6 +287,10 @@ static void foreign(int sig, struct ksiginfo* info, struct kucontext* uc) {
         /* Android's app policy traps with a bare SECCOMP_RET_TRAP. */
         uint64_t* x = uc->mcontext.regs;
         switch (info->syscall) {
+        case NR_set_robust_list:
+        case NR_get_robust_list:
+            x[0] = cfg.robust ? (uint64_t)robust_registration(info->syscall, x) : (uint64_t)-ENOSYS;
+            break;
         case 202: /* accept: apps must use accept4 (Xwayland does not) */
             x[0] = (uint64_t) sys(242 /* accept4 */, x[0], x[1], x[2], 0);
             break;
@@ -1323,6 +1328,9 @@ static long emulate(long nr, const uint64_t* x) {
     long dirfd = (long) (int) x[0];
     const char* path = (const char*) x[1];
     switch (nr) {
+    case NR_set_robust_list: case NR_get_robust_list:
+        if (cfg.robust) return robust_registration(nr, x);
+        return sys6(nr, x[0], x[1], x[2], 0, 0, 0);
     case NR_mmap: case NR_munmap: case 216: case 233: return managed_vm_call(nr,x);
     case NR_openat: {
         long flags = (long) x[2];
@@ -1391,7 +1399,7 @@ static long emulate(long nr, const uint64_t* x) {
     case NR_umount2: return do_umount((const char*) x[0]);
     case NR_unshare: return do_unshare((long) x[0]);
     case NR_mprotect:
-        if (x[2]==EXEC_STACK) { managed_forget_all(); return do_mprotect(x); }
+        if (x[2]==EXEC_STACK) return managed_forget_all() ? do_mprotect(x) : -EAGAIN;
         return managed_vm_call(nr,x);
     case NR_mkdirat: ON_HOST(0, IN_LOCKED_DIR(host, sys(NR_mkdirat, AT_FDCWD, host, x[2], 0)));
     case NR_mknodat: ON_HOST(0, IN_LOCKED_DIR(host, sys(NR_mknodat, AT_FDCWD, host, x[2], x[3])));
@@ -1508,7 +1516,7 @@ static long emulate(long nr, const uint64_t* x) {
     case NR_shmctl:
     case NR_shmat:
     case NR_shmdt:
-        if ((nr==NR_shmat && x[1]) || nr==NR_shmdt) managed_forget_all();
+        if (((nr==NR_shmat && x[1]) || nr==NR_shmdt) && !managed_forget_all()) return -EAGAIN;
         return emulate_sysv(nr,x);
     case NR_semget:
     case NR_semctl:
