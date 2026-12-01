@@ -31,7 +31,7 @@ static const uint16_t trapped[] = {
     NR_mmap, NR_munmap, 216 /* mremap */, 233 /* madvise */, NR_mprotect,
     NR_set_robust_list, NR_get_robust_list,
     NR_clone3, /* ENOSYS, as under Android: CLONE_CLEAR_SIGHAND would drop our handler */
-    NR_mount, NR_umount2, NR_unshare,
+    NR_mount, NR_umount2, NR_unshare, 41 /* pivot_root */,
     /* ENOSYS: the new mount API takes paths we would not translate (libglnx,
      * Flatpak's, opened the host's root with open_tree()), and falls back. */
     NR_open_tree, NR_move_mount, NR_fsopen, NR_fsconfig, NR_fsmount, NR_fspick, NR_mount_setattr,
@@ -45,6 +45,9 @@ struct sock_filter {
 
 #define LD_ABS 0x20 /* BPF_LD | BPF_W | BPF_ABS */
 #define JEQ 0x15    /* BPF_JMP | BPF_JEQ | BPF_K */
+#define JSET 0x45   /* BPF_JMP | BPF_JSET | BPF_K */
+/* CLONE_NEWTIME, NEWNS, NEWCGROUP, NEWUTS, NEWIPC, NEWUSER, NEWPID, NEWNET */
+#define CLONE_NAMESPACES 0x7e020080u
 #define RET 0x06    /* BPF_RET | BPF_K */
 #define RET_ALLOW 0x7fff0000u
 #define RET_TRAP 0x00030000u
@@ -64,7 +67,7 @@ struct sock_filter {
 
 long install_filter(void) {
     uint64_t gadget = (uint64_t) burrow_gadget;
-    struct sock_filter f[10 + N_TRAPPED + 70];
+    struct sock_filter f[10 + N_TRAPPED + 80];
     int i = 0;
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 4}; /* arch */
     f[i++] = (struct sock_filter){JEQ, 1, 0, AUDIT_ARCH_AARCH64};
@@ -136,6 +139,12 @@ long install_filter(void) {
         f[i++] = (struct sock_filter){RET, 0, 0, RET_TRAP | TRAP_DATA};
         f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
     }
+    /* clone() into new namespaces only, see do_clone(). */
+    f[i++] = (struct sock_filter){JEQ, 0, 3, NR_clone};
+    f[i++] = (struct sock_filter){LD_ABS, 0, 0, 16}; /* args[0], low half */
+    f[i++] = (struct sock_filter){JSET, 0, 1, CLONE_NAMESPACES};
+    f[i++] = (struct sock_filter){RET, 0, 0, RET_TRAP | TRAP_DATA};
+    f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
     /* mprotect() of an executable stack only, see do_mprotect(). */
     f[i++] = (struct sock_filter){JEQ, 0, 3, NR_mprotect};
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 32}; /* args[2], low half */
@@ -1008,9 +1017,70 @@ static void relock_dir(const char* dir, uint32_t mode) {
         r_;                                                \
     })
 
+/* /proc/self/mountinfo of a process that mounts (see do_unshare()): the
+ * bindings as the mounts they stand for, which the kernel's list knows nothing
+ * of. bwrap looks every bind mount it made up there, to mount it again with
+ * its flags. */
+static int own_mountinfo(const char* host);
+
+static char* mount_field(char* at, const char* end, const char* path) {
+    for (; *path != 0 && at + 5 < end; path++) {
+        unsigned char c = (unsigned char) *path;
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\\') {
+            *at++ = '\\';
+            *at++ = (char) ('0' + (c >> 6));
+            *at++ = (char) ('0' + ((c >> 3) & 7));
+            *at++ = (char) ('0' + (c & 7));
+        } else {
+            *at++ = (char) c;
+        }
+    }
+    return at;
+}
+
+static long mountinfo_open(long flags) {
+    long fd = sys(279 /* memfd_create */, "burrow-mountinfo", (flags & O_CLOEXEC) ? 1 : 0, 0, 0);
+    if (fd < 0) return fd;
+    char line[PATH_MAX + 128];
+    static const char first[] = "1 0 0:1 / / rw,relatime - rootfs rootfs rw\n";
+    sys(64 /* write */, fd, first, sizeof(first) - 1, 0);
+    for (int i = 0; i < cfg.bind_count; i++) {
+        const struct bind* b = &cfg.binds[i];
+        int parent = -1;
+        for (int k = 0; k < cfg.bind_count; k++) {
+            const struct bind* p = &cfg.binds[k];
+            if (k != i && p->guest_length < b->guest_length && memcmp(p->guest, b->guest, p->guest_length) == 0 &&
+                b->guest[p->guest_length] == '/' && (parent < 0 || p->guest_length > cfg.binds[parent].guest_length))
+                parent = k;
+        }
+        char* at = format_unsigned(line, (unsigned long) i + 2);
+        *at++ = ' ';
+        at = format_unsigned(at, (unsigned long) parent + 2);
+        at = (char*) memcpy(at, " 0:", 3) + 3;
+        at = format_unsigned(at, (unsigned long) i + 2);
+        at = (char*) memcpy(at, " / ", 3) + 3;
+        at = mount_field(at, line + sizeof(line) - 40, b->guest);
+        at = (char*) memcpy(at, " rw,relatime - bind bind rw\n", 28) + 28;
+        sys(64 /* write */, fd, line, at - line, 0);
+    }
+    sys(NR_lseek, fd, 0, 0 /* SEEK_SET */, 0);
+    return fd;
+}
+
+/* The id maps of a user namespace, which a kernel without them does not
+ * have: bwrap writes them for the namespace clone() pretended, and the ids
+ * are made up anyway. */
+static int id_map(const char* host) {
+    if (!starts_with(host, "/proc/")) return 0;
+    long n = length_of(host);
+    return (n > 8 && same(host + n - 8, "/uid_map")) || (n > 8 && same(host + n - 8, "/gid_map")) ||
+           (n > 10 && same(host + n - 10, "/setgroups"));
+}
+
 static long open_as_root(long nr, const char* host, long flags, long a, long b) {
     if (!(flags & O_PATH) && proc_maps(host)) return proc_maps_open(host, flags);
     if (!(flags & O_PATH) && proc_status(host)) return proc_status_open(host, flags);
+    if (!(flags & O_PATH) && own_mountinfo(host)) return mountinfo_open(flags);
     long r = sys(nr, AT_FDCWD, host, a, b);
     if (r == -ELOOP && (flags & O_NOFOLLOW) && !(flags & O_PATH)) {
         /* A faked hard link is its file, also unfollowed (ostree's checkouts). */
@@ -1019,6 +1089,7 @@ static long open_as_root(long nr, const char* host, long flags, long a, long b) 
     }
     int proc = r == -EACCES && !(flags & O_PATH) ? proc_file(host) : -1;
     if (proc >= 0) return proc_open(proc, flags);
+    if (r == -ENOENT && id_map(host)) return sys(NR_openat, AT_FDCWD, "/dev/null", flags & ~(long) (O_CREAT | O_EXCL), 0);
     if (r != -EACCES || id(FSUID) != 0 || (flags & O_PATH)) return r;
     struct kstat st;
     if ((flags & O_CREAT) && sys(NR_newfstatat, AT_FDCWD, host, &st, AT_SYMLINK_NOFOLLOW) == -ENOENT) {
@@ -1092,8 +1163,52 @@ static int own_namespace;
 
 static int may_mount(void) { return id(EUID) == 0 || own_namespace; }
 
+/* note_path() of the directory @fd, opened by the guest path @guest in a process that mounts. */
+static void note_opened(long fd, const char* guest) {
+    if (!own_namespace) return;
+    char link[32] = "/proc/self/fd/", host[PATH_MAX];
+    format_unsigned(link + 14, (unsigned long) fd);
+    long n = sys(NR_readlinkat, AT_FDCWD, link, host, PATH_MAX - 1);
+    if (n <= 0 || host[0] != '/') return;
+    host[n] = 0;
+    note_path(host, guest);
+}
+
+static int own_mountinfo(const char* host) {
+    long n = length_of(host);
+    return own_namespace && starts_with(host, "/proc/") && n > 10 && same(host + n - 10, "/mountinfo");
+}
+
 static long do_unshare(long flags) {
     if (flags & (0x00020000 /* CLONE_NEWNS */ | 0x10000000 /* CLONE_NEWUSER */)) own_namespace = 1;
+    return 0;
+}
+
+/* clone() into new namespaces, as bwrap starts its sandbox: the kernel
+ * refuses an app (and this phone's has no user namespaces at all). The child
+ * is made without them and may mount and chroot as after unshare(). Only a
+ * fork: a child on a stack of its own would return from our handler there. */
+static long do_clone(const uint64_t* x) {
+    if ((x[0] & 0x100 /* CLONE_VM */) || x[1] != 0) return -EPERM;
+    int own = own_namespace;
+    if (x[0] & (0x00020000 /* CLONE_NEWNS */ | 0x10000000 /* CLONE_NEWUSER */)) own_namespace = 1;
+    long r = sys6(NR_clone, (long) (x[0] & ~(uint64_t) CLONE_NAMESPACES), 0, (long) x[2], (long) x[3], (long) x[4], 0);
+    if (r != 0) own_namespace = own; /* the parent, or no child */
+    return r;
+}
+
+/* The file behind /proc/self/fd/N, the host path @host: its own host path,
+ * in place. bwrap 0.13 names both ends of a bind mount this way. */
+static long behind_fd(char* host) {
+    if (!starts_with(host, "/proc/")) return 0;
+    long fd = sys(NR_openat, AT_FDCWD, host, O_PATH | O_CLOEXEC, 0);
+    if (fd < 0) return fd;
+    char link[32] = "/proc/self/fd/";
+    format_unsigned(link + 14, (unsigned long) fd);
+    long n = sys(NR_readlinkat, AT_FDCWD, link, host, PATH_MAX - 1);
+    sys(NR_close, fd, 0, 0, 0);
+    if (n <= 0 || host[0] != '/') return -ENOENT;
+    host[n] = 0;
     return 0;
 }
 
@@ -1105,6 +1220,11 @@ static long mount_point(const char* target, char* guest) {
     long r = guest_absolute(AT_FDCWD, target, absolute);
     if (r >= 0) r = to_host(absolute, 1, host, guest);
     if (r < 0) return r;
+    if (starts_with(guest, "/proc/")) {
+        r = behind_fd(host);
+        if (r >= 0) r = host_to_guest(host, guest, PATH_MAX);
+        if (r < 0) return r;
+    }
     long n = length_of(guest);
     if (n > 1 && guest[n - 1] == '/') guest[--n] = 0;
     return n;
@@ -1144,13 +1264,56 @@ static long add_binding(const char* guest, long g, const char* host, long h, int
  * recursive one takes the bindings below its source along, as the kernel
  * takes the mounts: Flatpak binds /dev and /sys whole, and the GPU's render
  * node and sysfs entries are bindings below them. */
-static long do_mount(const char* source, const char* target, long flags) {
+/* A new filesystem of @type at @guest (@g bytes): /proc and /sys are the
+ * ones the guest has, a tmpfs is a new directory in the guest's /tmp, which
+ * goes with it (bwrap builds its new root in one and wants it empty). The
+ * others pretend. ponytail: the directory stays until /tmp is cleared;
+ * remove it at the last umount if sandboxes pile up. */
+static long new_filesystem(const char* type, const char* guest, long g) {
+    static unsigned made;
+    char host[PATH_MAX], resolved[PATH_MAX];
+    if (type == 0) return 0;
+    if (same(type, "proc") || same(type, "sysfs")) {
+        long r = to_host(type[0] == 'p' ? "/proc" : "/sys", 1, host, resolved);
+        return r < 0 ? r : add_binding(guest, g, host, length_of(host), 0);
+    }
+    if (!same(type, "tmpfs")) return 0;
+    /* The first one's /tmp serves the next: bwrap's new root has none yet. */
+    static char first[PATH_MAX];
+    long r = to_host("/tmp", 1, host, resolved);
+    struct kstat st;
+    if (r < 0 || sys(NR_newfstatat, AT_FDCWD, host, &st, 0) < 0) {
+        if (first[0] == 0) return r < 0 ? r : -ENOENT;
+        copy(host, PATH_MAX, first);
+    } else if (first[0] == 0) {
+        copy(first, PATH_MAX, host);
+    }
+    long n = length_of(host);
+    if (n + 64 >= PATH_MAX) return -ENAMETOOLONG;
+    char* at = (char*) memcpy(host + n, "/.burrow-tmpfs-", 15) + 15;
+    at = format_unsigned(at, (unsigned long) sys(NR_getpid, 0, 0, 0, 0));
+    *at++ = '-';
+    at = format_unsigned(at, __atomic_add_fetch(&made, 1, __ATOMIC_RELAXED));
+    r = sys(NR_mkdirat, AT_FDCWD, host, 0777, 0);
+    if (r < 0) return r;
+    return add_binding(guest, g, host, at - host, 1);
+}
+
+static long do_mount(const char* source, const char* target, const char* type, long flags) {
     char host[PATH_MAX], guest[PATH_MAX], from[PATH_MAX], below[PATH_MAX];
     if (!may_mount()) return -EPERM;
-    if (!(flags & 4096 /* MS_BIND */) || (flags & 32 /* MS_REMOUNT */)) return 0;
+    if (flags & 32 /* MS_REMOUNT */) return 0;
+    if (!(flags & 4096 /* MS_BIND */)) {
+        if (flags & (1 << 17 | 1 << 18 | 1 << 19 | 1 << 20 /* propagation */ | 8192 /* MS_MOVE */)) return 0;
+        long g = mount_point(target, guest);
+        return g < 0 ? g : new_filesystem(type, guest, g);
+    }
     if (source == 0) return -EFAULT;
     long r = host_path(AT_FDCWD, source, 1, host);
+    if (r >= 0) r = behind_fd(host);
     if (r < 0) return r;
+    /* bwrap binds "/oldroot/": a binding's host path has no slash at its end (guest_part()). */
+    for (long h = length_of(host); h > 1 && host[h - 1] == '/';) host[--h] = 0;
     long g = mount_point(target, guest);
     if (g < 0) return g;
     long f = (flags & 16384 /* MS_REC */) ? mount_point(source, from) : -1;
@@ -1181,13 +1344,18 @@ static long do_umount(const char* target) {
     char guest[PATH_MAX];
     if (!may_mount()) return -EPERM;
     long g = mount_point(target, guest);
+    /* The root pivot_root() left behind: bwrap goes back to it by its fd and unmounts ".", which is no path here anymore. */
+    if (g == -ENOENT) return 0;
     if (g < 0) return g;
+    /* With what is mounted below it, as the lazy umount bwrap asks for. */
+    int kept = 0;
     for (int i = 0; i < cfg.bind_count; i++) {
-        if (!same(cfg.binds[i].guest, guest)) continue;
-        memmove(&cfg.binds[i], &cfg.binds[i + 1], (cfg.bind_count - i - 1) * sizeof(*cfg.binds));
-        cfg.bind_count--;
-        break;
+        const struct bind* b = &cfg.binds[i];
+        if (b->guest_length >= g && memcmp(b->guest, guest, g) == 0 && (b->guest[g] == 0 || b->guest[g] == '/')) continue;
+        if (kept != i) memmove(&cfg.binds[kept], b, sizeof(*b));
+        kept++;
     }
+    cfg.bind_count = kept;
     return 0;
 }
 
@@ -1239,6 +1407,37 @@ static long do_chroot(const char* path) {
     set_root_alias();
     record_root();
     return 0;
+}
+
+/* pivot_root(): @new_root becomes the root as with chroot(); the old root and
+ * what was mounted on it stay visible at @put_old, when that is a directory of
+ * the new one (bwrap binds its sandbox from /oldroot into /newroot, then
+ * pivots into /newroot with the old root stacked out of sight). */
+static long do_pivot_root(const char* new_root, const char* put_old) {
+    char to[PATH_MAX], old[PATH_MAX], below[PATH_MAX], root[sizeof(cfg.root)];
+    if (!may_mount()) return -EPERM;
+    long n = mount_point(new_root, to);
+    if (n < 0) return n;
+    long o = mount_point(put_old, old);
+    if (o < 0) return o;
+    if (n == 1) return -16 /* EBUSY */;
+    if (o < n || memcmp(old, to, n) != 0 || (old[n] != 0 && old[n] != '/')) return -EINVAL;
+    if (o > n) {
+        int count = cfg.bind_count;
+        for (int i = 0; i < count; i++) {
+            const struct bind* b = &cfg.binds[i];
+            if (b->guest_length >= n && memcmp(b->guest, to, n) == 0 && (b->guest[n] == 0 || b->guest[n] == '/')) continue;
+            if (o + b->guest_length >= (long) sizeof(below)) return -ENAMETOOLONG;
+            memcpy(below, old, o);
+            memcpy(below + o, b->guest, b->guest_length + 1);
+            long r = add_binding(below, o + b->guest_length, b->host, b->host_length, b->walked);
+            if (r < 0) return r;
+        }
+        memcpy(root, cfg.root, cfg.root_length + 1);
+        long r = add_binding(old, o, root, cfg.root_length, 1);
+        if (r < 0) return r;
+    }
+    return do_chroot(to);
 }
 
 /* -- Dispatch ------------------------------------------------------------------------------- */
@@ -1346,8 +1545,10 @@ static long emulate(long nr, const uint64_t* x) {
         r = open_direct(guest, flags, (long) x[3]);
         if (r != -ELOOP && r != -EINVAL && r != -EACCES) return l2s_path_fd(r, flags);
         int follow = !(flags & O_NOFOLLOW) && (flags & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL);
-        r = to_host(guest, follow, host, 0);
+        char resolved[PATH_MAX];
+        r = to_host(guest, follow, host, resolved);
         if (r >= 0) r = l2s_path_fd(open_as_root(NR_openat, host, flags, flags, (long) x[3]), flags);
+        if (r >= 0 && (flags & O_PATH)) note_opened(r, resolved);
         if (r == -EACCES && same(guest, "/proc/net/tcp")) return steam_tcp_open(guest, flags);
         return r;
     }
@@ -1400,9 +1601,11 @@ static long emulate(long nr, const uint64_t* x) {
         ON_HOST(1, sys(NR_chdir, host, 0, 0, 0));
     }
     case NR_chroot: return do_chroot((const char*) x[0]);
-    case NR_mount: return do_mount((const char*) x[0], (const char*) x[1], (long) x[3]);
+    case NR_mount: return do_mount((const char*) x[0], (const char*) x[1], (const char*) x[2], (long) x[3]);
+    case 41 /* pivot_root */: return do_pivot_root((const char*) x[0], (const char*) x[1]);
     case NR_umount2: return do_umount((const char*) x[0]);
     case NR_unshare: return do_unshare((long) x[0]);
+    case NR_clone: return do_clone(x);
     case NR_mprotect:
         if (x[2]==EXEC_STACK) return managed_forget_all() ? do_mprotect(x) : -EAGAIN;
         {

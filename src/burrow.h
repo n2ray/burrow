@@ -33,7 +33,7 @@
 #endif
 
 #define PATH_MAX 4096
-#define MAX_BINDS 128 /* bwrap's sandboxes (Flatpak) bind a few dozen */
+#define MAX_BINDS 384 /* bwrap's sandboxes: Flatpak binds a few dozen, the Steam Runtime a few hundred */
 #define MAX_GROUPS 32
 /* SECCOMP_RET_DATA of Burrow's filter, seen as si_errno: tells our traps
  * from those of the guest's own filters and of Android's. */
@@ -55,7 +55,7 @@ enum {
     NR_getpid = 172, NR_getuid = 174, NR_geteuid = 175, NR_getgid = 176, NR_getegid = 177, NR_gettid = 178,
     NR_socket = 198, NR_bind = 200, NR_connect = 203, NR_getsockname = 204, NR_getpeername = 205, NR_sendto = 206, NR_recvfrom = 207, NR_getsockopt = 209, NR_sendmsg = 211, NR_munmap = 215, NR_execve = 221, NR_mmap = 222, NR_mprotect = 226,
     NR_renameat2 = 276, NR_seccomp = 277, NR_execveat = 281, NR_statx = 291, NR_openat2 = 437,
-    NR_clone3 = 435, NR_faccessat2 = 439, NR_fchmodat2 = 452, NR_process_vm_readv = 270,
+    NR_clone = 220, NR_clone3 = 435, NR_faccessat2 = 439, NR_fchmodat2 = 452, NR_process_vm_readv = 270,
     NR_set_robust_list = 99, NR_get_robust_list = 100, NR_umount2 = 39, NR_mount = 40, NR_unshare = 97, NR_open_tree = 428, NR_move_mount = 429, NR_fsopen = 430,
     NR_fsconfig = 431, NR_fsmount = 432, NR_fspick = 433, NR_mount_setattr = 442,
     NR_shmget = 194, NR_shmctl = 195, NR_shmat = 196, NR_shmdt = 197, NR_msgget = 186, NR_msgctl = 187,
@@ -253,6 +253,7 @@ long guest_absolute(long dirfd, const char* path, char* out);
 long to_host(const char* guest, int follow, char* host, char* resolved);
 long host_path(long dirfd, const char* path, int follow, char* host);
 long host_to_guest(const char* host, char* out, long size);
+void note_path(const char* host, const char* guest);
 /* Records this process's root after chroot(), for /proc/<pid>/root in other processes. */
 void record_root(void);
 /* Whether the guest sees the host path @host (in the root or a binding). */

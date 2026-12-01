@@ -68,7 +68,9 @@ static const char* guest_part(const char* host, const char** guest) {
     for (int i = 0; i < cfg.bind_count; i++) {
         const struct bind* b = &cfg.binds[i];
         long n = b->host_length;
-        if (n > best && under(host, b->host, n)) {
+        /* Of two bindings of one directory, the later: bwrap binds /oldroot/home at
+         * /newroot/home and checks that what it opens there says so. */
+        if ((n > best || (n == best && (*guest)[0] != 0)) && under(host, b->host, n)) {
             best = n, rest = host + n, *guest = b->guest;
         } else if (cfg.root_alias_length > 0) {
             /* A binding of a directory of the rootfs, named by the rootfs's other path
@@ -93,7 +95,30 @@ int guest_sees(const char* host) {
     return guest_part(host, &guest) != 0;
 }
 
+/* One directory bound at two places has two guest paths, and the host path of
+ * an open file does not tell which it was opened by. The process that makes
+ * such mounts is told the one it last used: bwrap 0.13 opens /oldroot/home
+ * and /newroot/home, the same directory, and checks what each fd says. */
+#define NOTES 16
+static struct {
+    char host[512], guest[512];
+} notes[NOTES];
+static unsigned noted;
+
+void note_path(const char* host, const char* guest) {
+    long h = length_of(host), g = length_of(guest);
+    if (h >= (long) sizeof(notes->host) || g >= (long) sizeof(notes->guest)) return;
+    unsigned at = noted % NOTES;
+    for (unsigned i = 0; i < NOTES && i < noted; i++)
+        if (same(notes[i].host, host)) at = i;
+    if (at == noted % NOTES) noted++;
+    memcpy(notes[at].host, host, h + 1);
+    memcpy(notes[at].guest, guest, g + 1);
+}
+
 long host_to_guest(const char* host, char* out, long size) {
+    for (unsigned i = 0; i < NOTES && i < noted; i++)
+        if (same(notes[i].host, host)) return copy(out, size, notes[i].guest);
     const char* guest;
     const char* rest = guest_part(host, &guest);
     if (rest == 0) return copy(out, size, host);

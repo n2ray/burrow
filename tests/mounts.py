@@ -83,12 +83,17 @@ ok(in_child(child_sees), "children and exec keep the binding")
 
 
 def sandbox():
-    """bwrap's way: binds into a new root, then chroot."""
-    if mount(d + "/src", d + "/root/mnt") or mount("/etc", d + "/root/etc") or mount("tmpfs", d, "tmpfs", 0):
+    """bwrap's way: binds into a new root in a tmpfs, then chroot."""
+    t = d + "/empty"
+    if mount("tmpfs", t, "tmpfs", 0) or os.listdir(t) != []:
         return False
-    if mount(None, d + "/root/etc", None, MS_REMOUNT | MS_BIND | MS_RDONLY):
+    os.makedirs(t + "/root/mnt")
+    os.mkdir(t + "/root/etc")
+    if mount(d + "/src", t + "/root/mnt") or mount("/etc", t + "/root/etc"):
         return False
-    os.chroot(d + "/root")
+    if mount(None, t + "/root/etc", None, MS_REMOUNT | MS_BIND | MS_RDONLY):
+        return False
+    os.chroot(t + "/root")
     os.chdir("/")
     return (sorted(os.listdir("/")) == ["etc", "mnt"] and open("/mnt/sub/file").read() == "bound"
             and open("/mnt/abs").read() == release and open("/mnt/hard").read() == "bound"
@@ -152,4 +157,24 @@ libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
 ok(libc.mprotect(page, os.sysconf("SC_PAGE_SIZE"), 0x01000007) == 0, "mprotect of an executable stack")
 
 shutil.rmtree(d)
+
+# bwrap itself, as the Steam Runtime and Flatpak start it: clone() into new
+# namespaces, a tmpfs as the new root, pivot_root() twice, /proc/self/mountinfo.
+import shutil
+import subprocess
+
+if shutil.which("bwrap"):
+    base = ["bwrap", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+            "--ro-bind", "/etc", "/etc"]
+    r = subprocess.run(base + ["/bin/sh", "-c", "ls /"], capture_output=True, text=True)
+    ok(r.returncode == 0 and sorted(r.stdout.split()) == ["bin", "etc", "lib", "usr"],
+       "bwrap: a new root of binds and symlinks" + (": " + r.stderr.strip() if r.returncode else ""))
+    r = subprocess.run(base + ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "/bin/sh", "-c",
+                               "test -r /proc/self/stat && test -c /dev/null && touch /tmp/x && ls /tmp"],
+                       capture_output=True, text=True)
+    ok(r.returncode == 0 and r.stdout.split() == ["x"],
+       "bwrap: /proc, /dev and an empty tmpfs" + (": " + r.stderr.strip() if r.returncode else ""))
+    r = subprocess.run(["bwrap", "--bind", "/", "/", "/bin/true"], capture_output=True, text=True)
+    ok(r.returncode == 0, "bwrap: the whole root bound" + (": " + r.stderr.strip() if r.returncode else ""))
+
 sys.exit(1 if fails else 0)
