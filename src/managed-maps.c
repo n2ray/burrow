@@ -343,3 +343,58 @@ void managed_owner_died(long tid,uintptr_t node,uintptr_t word) {
     mark_owner(tid,node,word);
     unlock_gate(1);
 }
+
+/* Whether every mapping in [start, end) is private (not one is missing or
+ * shared), by the kernel's own list. */
+static int all_private(uintptr_t start,uintptr_t end) {
+    long fd=sys(NR_openat,AT_FDCWD,"/proc/self/maps",O_RDONLY|O_CLOEXEC,0);
+    if (fd<0) return 0;
+    char chunk[2048], line[192];
+    size_t used=0;
+    uintptr_t covered=start;
+    int ok=1;
+    long size;
+    while (ok && covered<end && (size=sys(NR_read,fd,chunk,sizeof(chunk),0))>0) {
+        for (long i=0;i<size && ok && covered<end;i++) {
+            if (chunk[i]!='\n') {
+                if (used<sizeof(line)-1) line[used++]=chunk[i];
+                continue;
+            }
+            line[used]=0;
+            used=0;
+            const char *at=line;
+            uintptr_t from=parse_hex(&at);
+            if (*at++!='-') continue;
+            uintptr_t to=parse_hex(&at);
+            if (to<=covered) continue;
+            if (from>covered || at[0]!=' ' || at[4]!='p') ok=0; /* a hole, a shared mapping */
+            else covered=to;
+        }
+    }
+    sys(NR_close,fd,0,0,0);
+    return ok && covered>=end;
+}
+
+/* mprotect() to executable that SELinux refused (execmod): apps may not run
+ * what they wrote into a private mapping of a file, and Wine relocates a DLL
+ * it mapped before it makes the code executable ("failed to set protection,
+ * noexec filesystem?"). Anonymous memory they may: the range becomes a copy
+ * of itself there, put in place in one step. The file is no longer named in
+ * /proc/self/maps. shortcut: what another thread writes during the copy is
+ * lost; loaders write before they publish the mapping. */
+long managed_exec_private(const uint64_t *a) {
+    if (!granule || (a[0]&(granule-1)) || !a[1]) return -EACCES;
+    uintptr_t start=a[0];
+    size_t size=(a[1]+granule-1)&~(granule-1);
+    if (start+size<start || !all_private(start,start+size)) return -EACCES;
+    if (sys(NR_mprotect,start,size,PROT_READ,0)<0) return -EACCES;
+    long copy=sys6(NR_mmap,0,(long)size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if (copy<0 && copy>-4096) return -EACCES;
+    memcpy((void*)copy,(const void*)start,size);
+    long moved=sys6(216 /* mremap */,copy,(long)size,(long)size,3 /* MREMAP_MAYMOVE | MREMAP_FIXED */,(long)start,0);
+    if ((uintptr_t)moved!=start) {
+        sys(NR_munmap,copy,size,0,0);
+        return -EACCES;
+    }
+    return sys(NR_mprotect,start,size,a[2],0);
+}

@@ -276,6 +276,7 @@ void managed_owner_died(long tid, uintptr_t node, uintptr_t word);
 int managed_forget_all(void);
 void managed_page_size(unsigned long size);
 long managed_vm_call(long nr, const uint64_t *args);
+long managed_exec_private(const uint64_t *args);
 long emulate_execve(long dirfd, const char* path, char* const* argv, char* const* envp, long flags);
 
 /* Statistics (-s): Burrow's own steps, counted past the syscalls. */

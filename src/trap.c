@@ -1405,7 +1405,10 @@ static long emulate(long nr, const uint64_t* x) {
     case NR_unshare: return do_unshare((long) x[0]);
     case NR_mprotect:
         if (x[2]==EXEC_STACK) return managed_forget_all() ? do_mprotect(x) : -EAGAIN;
-        return managed_vm_call(nr,x);
+        {
+            long r=managed_vm_call(nr,x);
+            return r==-EACCES && (x[2]&PROT_EXEC) ? managed_exec_private(x) : r;
+        }
     case NR_mkdirat: ON_HOST(0, IN_LOCKED_DIR(host, sys(NR_mkdirat, AT_FDCWD, host, x[2], 0)));
     case NR_mknodat: ON_HOST(0, IN_LOCKED_DIR(host, sys(NR_mknodat, AT_FDCWD, host, x[2], x[3])));
     case NR_unlinkat: {
