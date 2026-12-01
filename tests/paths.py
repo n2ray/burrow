@@ -238,8 +238,13 @@ ok(openat2(fd, "sub/esc/", DIR, BENEATH) == -errno.EXDEV, "openat2 BENEATH: a sy
 ok(openat2(fd, "rel/", DIR, BENEATH | NO_SYMLINKS) == -errno.ELOOP, "openat2 BENEATH | NO_SYMLINKS: ELOOP")
 ok(openat2(fd, "abs", os.O_PATH | os.O_NOFOLLOW, BENEATH) == 0, "openat2 BENEATH: the symlink itself, not followed")
 ok(openat2(fd, "sub/new", os.O_WRONLY | os.O_CREAT | os.O_EXCL, BENEATH, 0o644) == 0 and os.path.isfile(e + "/sub/new"), "openat2 BENEATH: O_CREAT")
+ok(openat2(fd, "sub/", DIR, 0) == 0, "openat2 with no resolve: a directory (GNU tar archiving sub/file)")
+ok(openat2(fd, "missing/", DIR, 0) == -errno.ENOENT, "openat2 with no resolve: ENOENT, not ENOSYS")
 os.close(fd)
 if shutil.which("tar"):
+    open(e + "/sub/deep/file", "w").close()
+    r = subprocess.run(["tar", "cf", os.devnull, "-C", e, "sub/deep/file"], capture_output=True, text=True)
+    ok(r.returncode == 0, "tar archives a file by a path with directories" + (": " + r.stderr.strip() if r.returncode else ""))
     subprocess.run(["tar", "cf", e + "/x.tar", "-C", e, "sub"], check=True)
     os.makedirs(e + "/out")
     r = subprocess.run(["tar", "xf", e + "/x.tar", "-C", e + "/out"], capture_output=True, text=True)

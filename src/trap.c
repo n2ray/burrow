@@ -1368,9 +1368,12 @@ static long emulate(long nr, const uint64_t* x) {
             uint64_t y[4] = {x[0], x[1], how->flags, how->mode};
             return emulate(NR_openat, y);
         }
-        int follow = !(how->flags & O_NOFOLLOW) && (how->flags & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL);
-        ON_HOST(follow, l2s_path_fd(open_as_root(NR_openat2, host, (long) how->flags, (long) how, (long) x[3]),
-                                    (long) how->flags));
+        /* No resolve: openat(), which Android lets apps call (openat2 it
+         * traps, and GNU tar 1.35 opens the directories of the files it
+         * archives this way, taking ENOSYS for a failure). */
+        if (how == 0) return -EFAULT;
+        uint64_t y[4] = {x[0], x[1], how->flags, how->mode};
+        return emulate(NR_openat, y);
     }
     case NR_getdents64: {
         long r;
