@@ -90,12 +90,47 @@ extern void robust_supervisor_exit(long tid);
 extern int managed_pool_init(void);
 extern void managed_pool_guest(void);
 
+/* Keep the procfs directory alive while its tracee can have a robust
+ * registration. On Android the dentry can otherwise be reclaimed and
+ * recreated with a different inode while the same thread is still alive.
+ * Descriptors stay in the supervisor, outside the guest's fd table. */
+static struct task_pin { long tid, fd; } pins[MAX_PROCESSES];
+static unsigned pin_count;
+
+static void pin_task(long tid) {
+    for (unsigned i = 0; i < pin_count; i++)
+        if (pins[i].tid == tid) return;
+    if (pin_count == MAX_PROCESSES) return;
+    char path[40] = "/proc/";
+    format_unsigned(path + 6, (unsigned long)tid);
+    long fd = sys(NR_openat, AT_FDCWD, path, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+    if (fd >= 0) pins[pin_count++] = (struct task_pin){tid, fd};
+}
+
+static void unpin_task(long tid) {
+    for (unsigned i = 0; i < pin_count; i++) {
+        if (pins[i].tid != tid) continue;
+        sys(NR_close, pins[i].fd, 0, 0, 0);
+        pins[i] = pins[--pin_count];
+        return;
+    }
+}
+
 static void reaped(long pid, int status) {
     if (tracing && (status & 0xff) == 0x7f) {
         unsigned event = (unsigned)status >> 16;
         unsigned sig = ((unsigned)status >> 8) & 0xff;
-        if (event == PTRACE_EVENT_EXIT)
-            robust_supervisor_exit(pid);
+        if (event == PTRACE_EVENT_STOP) pin_task(pid);
+        if (event == 4 /* PTRACE_EVENT_EXEC */) {
+            unsigned long former_tid = 0;
+            if (sys(NR_ptrace, 0x4201 /* PTRACE_GETEVENTMSG */, pid, 0, (long)&former_tid) == 0 &&
+                former_tid && former_tid != (unsigned long)pid) {
+                unpin_task((long)former_tid);
+                unpin_task(pid);
+            }
+            pin_task(pid);
+        }
+        if (event == PTRACE_EVENT_EXIT) robust_supervisor_exit(pid);
         /* SEIZE reports inherited job control stops separately from signal
          * delivery. LISTEN keeps the task stopped until SIGCONT. */
         if (event == PTRACE_EVENT_STOP && sig >= 19 && sig <= 22) {
@@ -105,6 +140,7 @@ static void reaped(long pid, int status) {
         }
         return;
     }
+    if (tracing) unpin_task(pid);
     if (pid == main_child) main_status = status;
 }
 
@@ -275,6 +311,7 @@ static void launch(long argc, char** argv, char** envp) {
             unsigned options = 2 | 4 | 8 | 16 | 64;
             unsigned char enabled = sys(NR_ptrace, PTRACE_SEIZE, child, 0, options) == 0;
             tracing = enabled;
+            if (enabled) pin_task(child);
             if (!enabled) say("robust supervision unavailable", "", 0);
             long written;
             do written = sys(NR_write, gate[1], &enabled, 1, 0); while (written == -EINTR);
