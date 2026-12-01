@@ -198,6 +198,16 @@ for t in threads:
     t.join()
 ok(not errors, "8 threads x 1500 path calls")
 
+# A symlink to a directory opened as a directory (where the kernel has no openat2, O_NOFOLLOW said ENOTDIR of it)
+l = tempfile.mkdtemp()
+os.mkdir(l + "/real")
+open(l + "/real/f", "w").close()
+os.symlink("real", l + "/rel")
+os.symlink(l + "/real", l + "/abs")
+ok(os.listdir(l + "/rel") == ["f"], "a relative symlink to a directory lists as one")
+ok(os.listdir(l + "/abs") == ["f"], "an absolute symlink to a directory lists as one")
+ok(len(os.listdir("/bin")) > 0, "/bin lists")
+
 # openat2(RESOLVE_BENEATH), checked on the guest's tree (GNU tar 1.35 opens every directory it extracts into so)
 import ctypes
 import subprocess

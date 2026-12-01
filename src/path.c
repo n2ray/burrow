@@ -318,6 +318,13 @@ static long open_no_symlinks(const char* host, struct open_how* how) {
     if (r < 0) return r;
     long flags = (long) how->flags;
     long fd = sys(NR_openat, AT_FDCWD, host, flags | O_NOFOLLOW, (long) how->mode);
+    /* O_DIRECTORY | O_NOFOLLOW says ENOTDIR of a symlink at the end, where
+     * openat2 says ELOOP and the caller walks it: `ls /bin` was "Not a
+     * directory". */
+    if (fd == -ENOTDIR && (flags & O_DIRECTORY) && !(flags & O_NOFOLLOW)) {
+        struct kstat st;
+        if (sys(NR_newfstatat, AT_FDCWD, host, &st, AT_SYMLINK_NOFOLLOW) == 0 && (st.mode & S_IFMT) == S_IFLNK) return -ELOOP;
+    }
     /* O_PATH | O_NOFOLLOW opens a symlink itself: RESOLVE_NO_SYMLINKS refuses it unless O_NOFOLLOW was asked. */
     if (fd >= 0 && (flags & O_PATH) && !(flags & O_NOFOLLOW)) {
         struct kstat st;
