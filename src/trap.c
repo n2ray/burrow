@@ -1706,16 +1706,49 @@ static int claim_stack(void) {
     return -1;
 }
 
+/* Whether the handler may wait in this call: a guest signal must interrupt it
+ * then. Also the calls that leave the mask to a new program or to a handler
+ * of the guest's. */
+static int may_wait(const struct ksiginfo* info) {
+    if (info->code != SYS_SECCOMP || info->errno_ != TRAP_DATA) return 1; /* foreign(): accept(), a guest handler */
+    switch (info->syscall) {
+    case NR_openat: case NR_openat2: /* a FIFO, a terminal */
+    case NR_connect: case NR_sendmsg: case NR_sendto: case NR_recvfrom:
+    case NR_semop: case NR_semtimedop: case NR_msgrcv: case NR_msgsnd:
+    case NR_rt_sigsuspend: case NR_ppoll: case NR_pselect6: case NR_epoll_pwait: case NR_epoll_pwait2:
+    case NR_ioctl: /* TCSETSW drains */
+    case NR_execve: case NR_execveat:
+        return 1;
+    }
+    return 0;
+}
+
+/* The guest's mask is back for a call that may wait, so that signals
+ * interrupt it. Their handlers then run inside ours and see our pc and stack
+ * as the interrupted context. For the other calls the signals stay blocked
+ * (sa_mask) but the faults the guest lets in, and the kernel delivers what
+ * came meanwhile when our handler returns, at the trapped syscall like a real
+ * one's: Wine takes a context that is neither its kernel stack nor ARM64EC
+ * code for emulated x86-64 code, and its SIGUSR1 (APCs, suspension) found
+ * 64-bit Windows programs in our gadget. shortcut: the calls that may wait
+ * still show our context, they would have to run on the guest's stack. */
+static void open_signals(const struct ksiginfo* info, const struct kucontext* uc) {
+    const uint64_t faults = 1ull << (4 - 1) /* SIGILL */ | 1ull << (5 - 1) /* SIGTRAP */ | 1ull << (7 - 1) /* SIGBUS */ |
+                            1ull << (8 - 1) /* SIGFPE */ | 1ull << (11 - 1) /* SIGSEGV */;
+    uint64_t mask = uc->sigmask;
+    if (!may_wait(info)) mask |= ~(faults | SIGSYS_BIT);
+    sys(NR_rt_sigprocmask, SIG_SETMASK, &mask, 0, 8);
+}
+
 /* On a stack of ours, which becomes the sigaltstack. Changed from here: the
  * kernel refuses to change it from the sigaltstack in use, where SA_ONSTACK
  * may have put the handler. Signals are blocked until then (sa_mask): one
- * would go at the top of the guest's sigaltstack, over our frame. Then the
- * guest's mask is back, so that they interrupt a blocking emulated call. */
+ * would go at the top of the guest's sigaltstack, over our frame. */
 static void on_our_stack(int sig, struct ksiginfo* info, struct kucontext* uc) {
     int slot = (int) (((char*) __builtin_frame_address(0) - stacks) / STACK_SIZE);
     struct kstack ours = {stacks + (long) slot * STACK_SIZE, 0, STACK_SIZE};
     stack_switched[slot] = sys(NR_sigaltstack, &ours, &saved_stack[slot], 0, 0) == 0;
-    sys(NR_rt_sigprocmask, SIG_SETMASK, &uc->sigmask, 0, 8);
+    open_signals(info, uc);
     on_sigsys(sig, info, uc);
 }
 
@@ -1723,7 +1756,7 @@ static void on_sigsys_entry(int sig, struct ksiginfo* info, struct kucontext* uc
     uint64_t start = stats ? ticks() : 0;
     int slot = claim_stack();
     if (slot < 0) {
-        sys(NR_rt_sigprocmask, SIG_SETMASK, &uc->sigmask, 0, 8);
+        open_signals(info, uc);
         on_sigsys(sig, info, uc);
     } else {
         burrow_call_on_stack(sig, info, uc, (void*) on_our_stack, stacks + (long) (slot + 1) * STACK_SIZE);
