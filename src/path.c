@@ -204,6 +204,18 @@ long guest_absolute(long dirfd, const char* path, char* out) {
         if (r < 0) return -EBADF;
         host[r] = 0;
         if (host[0] != '/') return -ENOTDIR; /* a pipe, a socket... */
+        /* A directory the guest's root does not show, opened before a chroot() or
+         * pivot_root() (bwrap keeps /proc that way and opens "self" in it from a
+         * root without one): no guest path names it, the kernel goes on resolving
+         * from the descriptor. Untidied, ".." is the kernel's there. See to_host(). */
+        if (!guest_sees(host)) {
+            long n = length_of(link);
+            if (n + 1 + length_of(path) >= PATH_MAX) return -ENAMETOOLONG;
+            memcpy(out, link, n);
+            out[n] = '/';
+            memcpy(out + n + 1, path, length_of(path) + 1);
+            return 0;
+        }
     }
     long n = host_to_guest(host, out, PATH_MAX);
     if (n < 0) return n;
@@ -641,9 +653,9 @@ static int other_root(unsigned long pid, char* out) {
  * directory fd: the kernel would follow the magic link to the fd's host
  * directory and never see a binding inside it (a bound file, say: its
  * placeholder in the rootfs would be opened instead). Gives in @out the guest
- * path it means, returns 1; 0 when @p is no such path or the guest cannot name
- * the directory, so that the kernel resolves it as before. The link alone,
- * with no <rest>, stays a magic link. */
+ * path it means, returns 1; 0 when @p is no such path; 2 when the guest cannot
+ * name the directory: the kernel resolves @p itself then, as a host path. The
+ * link alone, with no <rest>, stays a magic link. */
 static long proc_fd_guest(const char* p, char* out) {
     if (!starts_with(p, "/proc/")) return 0;
     const char* q = p + 6;
@@ -671,7 +683,7 @@ static long proc_fd_guest(const char* p, char* out) {
     if (r < 0) return r;
     dir[r] = 0;
     if (dir[0] != '/') return -ENOTDIR; /* a pipe, a socket... */
-    if (!guest_sees(dir)) return 0;
+    if (!guest_sees(dir)) return 2;
     long g = host_to_guest(dir, out, PATH_MAX);
     if (g < 0) return g;
     r = join(out, out, g, q);
@@ -705,6 +717,11 @@ long to_host(const char* guest, int follow, char* host, char* resolved) {
     char from_fd[PATH_MAX];
     long via_fd = proc_fd_guest(guest, from_fd);
     if (via_fd < 0) return via_fd;
+    if (via_fd == 2) { /* also in a root that has no /proc of its own */
+        long r = copy(host, PATH_MAX, guest);
+        if (r >= 0) r = copy(resolved, PATH_MAX, guest);
+        return r < 0 ? r : 0;
+    }
     if (via_fd > 0) return to_host(from_fd, follow, host, resolved);
     uint64_t start = stats_start();
     long r = probe(guest, follow, host, resolved);
