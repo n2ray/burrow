@@ -254,6 +254,8 @@ long to_host(const char* guest, int follow, char* host, char* resolved);
 long host_path(long dirfd, const char* path, int follow, char* host);
 long host_to_guest(const char* host, char* out, long size);
 void note_path(const char* host, const char* guest);
+long waiting(long nr, long a, long b, long c, long d, long e, long f);
+int open_waits(const char* host, long flags);
 /* Records this process's root after chroot(), for /proc/<pid>/root in other processes. */
 void record_root(void);
 /* Whether the guest sees the host path @host (in the root or a binding). */

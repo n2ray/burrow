@@ -456,7 +456,7 @@ static long ipc_wait(struct ipc_head* h, const struct ktimespec* deadline) {
     uint32_t seen = h->changes;
     h->waiters++;
     ipc_unlock(h);
-    long r = sys6(NR_futex, (long) &h->changes, FUTEX_WAIT_BITSET, seen, (long) deadline, 0, (long) 0xffffffffu);
+    long r = waiting(NR_futex, (long) &h->changes, FUTEX_WAIT_BITSET, seen, (long) deadline, 0, (long) 0xffffffffu);
     ipc_lock(h);
     h->waiters--;
     return r == -EINTR ? -EINTR : r == -ETIMEDOUT ? -EAGAIN : 0;

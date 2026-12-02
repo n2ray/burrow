@@ -313,6 +313,14 @@ static long dir_no_symlinks(char* p, long n) {
     return 0;
 }
 
+/* Whether open() of @host waits: a FIFO, until its other end is opened. The
+ * guest's signals are let in only then (waiting()). */
+int open_waits(const char* host, long flags) {
+    struct kstat st;
+    return !(flags & (04000 /* O_NONBLOCK */ | O_PATH | O_DIRECTORY)) && sys(NR_newfstatat, AT_FDCWD, host, &st, 0) == 0 &&
+           (st.mode & S_IFMT) == 0010000 /* S_IFIFO */;
+}
+
 /* RESOLVE_NO_SYMLINKS for the host path @host where the kernel has no openat2,
  * its last component apart: its directory checked as above, and a symlink at
  * the end refused if a trailing slash would follow it. */
@@ -342,7 +350,8 @@ static long open_no_symlinks(const char* host, struct open_how* how) {
     long r = up_to_last(host);
     if (r < 0) return r;
     long flags = (long) how->flags;
-    long fd = sys(NR_openat, AT_FDCWD, host, flags | O_NOFOLLOW, (long) how->mode);
+    long fd = open_waits(host, flags) ? waiting(NR_openat, AT_FDCWD, (long) host, flags | O_NOFOLLOW, (long) how->mode, 0, 0)
+                                      : sys(NR_openat, AT_FDCWD, host, flags | O_NOFOLLOW, (long) how->mode);
     /* O_DIRECTORY | O_NOFOLLOW says ENOTDIR of a symlink at the end, where
      * openat2 says ELOOP and the caller walks it: `ls /bin` was "Not a
      * directory". */
@@ -376,7 +385,8 @@ static long no_symlinks_path(const char* host, int follow) {
 /* openat2() of @host, done as above where the kernel or Android lacks it. */
 static long open_how_host(const char* host, struct open_how* how) {
     if (no_openat2) return open_no_symlinks(host, how);
-    long r = sys(NR_openat2, AT_FDCWD, host, how, sizeof(*how));
+    long r = open_waits(host, (long) how->flags) ? waiting(NR_openat2, AT_FDCWD, (long) host, (long) how, sizeof(*how), 0, 0)
+                                                 : sys(NR_openat2, AT_FDCWD, host, how, sizeof(*how));
     if (r != -ENOSYS) return r;
     no_openat2 = 1;
     return open_no_symlinks(host, how);

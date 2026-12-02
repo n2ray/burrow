@@ -605,11 +605,11 @@ static int dns_address(const char* addr, long length, char* out) {
 static long do_socket_path(long nr, long fd, const char* addr, long length) {
     char un[110];
     long un_length, dir;
-    if (nr == NR_connect && dns_address(addr, length, un)) return sys(nr, fd, un, 16, 0);
+    if (nr == NR_connect && dns_address(addr, length, un)) return waiting(nr, fd, (long) un, 16, 0, 0, 0);
     long r = socket_address(addr, length, nr == NR_connect, un, &un_length, &dir);
     if (r < 0) return r;
-    if (r == 0) return sys(nr, fd, addr, length, 0);
-    r = sys(nr, fd, un, un_length, 0);
+    if (r == 0) return nr == NR_connect ? waiting(nr, fd, (long) addr, length, 0, 0, 0) : sys(nr, fd, addr, length, 0);
+    r = nr == NR_connect ? waiting(nr, fd, (long) un, un_length, 0, 0, 0) : sys(nr, fd, un, un_length, 0);
     if (dir >= 0) sys(NR_close, dir, 0, 0, 0);
     return r;
 }
@@ -623,6 +623,37 @@ struct kmsghdr {
     size_t controllen;
     int flags;
 };
+
+#define MSG_DONTWAIT 0x40
+#define MSG_WAITALL 0x100
+#define O_NONBLOCK 04000
+
+long waiting(long nr, long a, long b, long c, long d, long e, long f);
+
+/* Whether a call on the socket @fd with @flags waits when it cannot go on. */
+static int socket_waits(long fd, long flags) {
+    return !(flags & MSG_DONTWAIT) && !(sys(NR_fcntl, fd, 3 /* F_GETFL */, 0, 0) & O_NONBLOCK);
+}
+
+/* sendmsg() that lets the guest's signals in only if it has to wait: first
+ * without waiting, then what a stream socket did not take. */
+static long send_message(long fd, const struct kmsghdr* m, long flags) {
+    long r = sys(NR_sendmsg, fd, m, flags | MSG_DONTWAIT, 0);
+    if (r == -EAGAIN) return socket_waits(fd, flags) ? waiting(NR_sendmsg, fd, (long) m, flags, 0, 0, 0) : r;
+    if (r < 0 || m == 0 || m->iovlen > 64 || !socket_waits(fd, flags)) return r;
+    struct { char* base; size_t length; } rest[64];
+    const struct { char* base; size_t length; }* iov = m->iov;
+    size_t skip = (size_t) r, n = 0;
+    for (size_t i = 0; i < m->iovlen; i++) {
+        if (skip >= iov[i].length) { skip -= iov[i].length; continue; }
+        rest[n].base = iov[i].base + skip, rest[n].length = iov[i].length - skip;
+        skip = 0, n++;
+    }
+    if (n == 0) return r;
+    struct kmsghdr more = {m->name, m->namelen, rest, n, 0, 0, 0}; /* the control data went with the first part */
+    long w = waiting(NR_sendmsg, fd, (long) &more, flags, 0, 0, 0);
+    return w < 0 ? r : r + w;
+}
 
 /* sendmsg(): SCM_CREDENTIALS must carry the real ids (D-Bus and X11 clients
  * send their own, which are fake), and a datagram's destination path the
@@ -666,20 +697,29 @@ static long do_sendmsg(long fd, const struct kmsghdr* m, long flags) {
             copy.namelen = (uint32_t) un_length;
         }
     }
-    long r = sys(NR_sendmsg, fd, changed ? &copy : m, flags, 0);
+    long r = send_message(fd, changed ? &copy : m, flags);
     if (dir >= 0) sys(NR_close, dir, 0, 0, 0);
     return r;
+}
+
+/* sendto() to @to, as send_message(). */
+static long send_to(const uint64_t* x, const char* to, long to_length) {
+    long fd = (long) x[0], size = (long) x[2], flags = (long) x[3];
+    long r = sys6(NR_sendto, fd, (long) x[1], size, flags | MSG_DONTWAIT, (long) to, to_length);
+    if (r == -EAGAIN) return socket_waits(fd, flags) ? waiting(NR_sendto, fd, (long) x[1], size, flags, (long) to, to_length) : r;
+    if (r < 0 || r >= size || !socket_waits(fd, flags)) return r;
+    long w = waiting(NR_sendto, fd, (long) x[1] + r, size - r, flags, (long) to, to_length);
+    return w < 0 ? r : r + w;
 }
 
 static long do_sendto(const uint64_t* x) {
     char un[110];
     long un_length, dir;
-    if (dns_address((const char*) x[4], (long) x[5], un))
-        return sys6(NR_sendto, (long) x[0], (long) x[1], (long) x[2], (long) x[3], (long) un, 16);
+    if (dns_address((const char*) x[4], (long) x[5], un)) return send_to(x, un, 16);
     long r = socket_address((const char*) x[4], (long) x[5], 1, un, &un_length, &dir);
     if (r < 0) return r;
-    if (r == 0) return sys6(NR_sendto, (long) x[0], (long) x[1], (long) x[2], (long) x[3], (long) x[4], (long) x[5]);
-    r = sys6(NR_sendto, (long) x[0], (long) x[1], (long) x[2], (long) x[3], (long) un, un_length);
+    if (r == 0) return send_to(x, (const char*) x[4], (long) x[5]);
+    r = send_to(x, un, un_length);
     if (dir >= 0) sys(NR_close, dir, 0, 0, 0);
     return r;
 }
@@ -687,7 +727,9 @@ static long do_sendto(const uint64_t* x) {
 /* recvfrom(): answers of the DNS proxy come from the nameserver, else
  * resolvers (glibc's, c-ares) drop them. */
 static long do_recvfrom(const uint64_t* x) {
-    long r = sys6(NR_recvfrom, (long) x[0], (long) x[1], (long) x[2], (long) x[3], (long) x[4], (long) x[5]);
+    long r = (x[3] & MSG_WAITALL) ? -EAGAIN : sys6(NR_recvfrom, (long) x[0], (long) x[1], (long) x[2], (long) x[3] | MSG_DONTWAIT, (long) x[4], (long) x[5]);
+    if (r == -EAGAIN && socket_waits((long) x[0], (long) x[3]))
+        r = waiting(NR_recvfrom, (long) x[0], (long) x[1], (long) x[2], (long) x[3], (long) x[4], (long) x[5]);
     char* from = (char*) x[4];
     if (r < 0 || cfg.dns_port == 0 || from == 0 || x[5] == 0 || *(const uint32_t*) x[5] < 8 ||
         *(const uint16_t*) from != AF_INET)
@@ -777,7 +819,8 @@ static long do_termios2(const uint64_t* x) {
         return 0;
     }
     memcpy(t, (const void*) x[2], 44);
-    return sys(NR_ioctl, x[0], cmd == TCSETS2 ? TCSETS : cmd == TCSETSW2 ? TCSETSW : TCSETSF, t, 0);
+    if (cmd == TCSETS2) return sys(NR_ioctl, x[0], TCSETS, t, 0);
+    return waiting(NR_ioctl, (long) x[0], cmd == TCSETSW2 ? TCSETSW : TCSETSF, (long) t, 0, 0, 0); /* drains first */
 }
 
 static long do_drm_version(const uint64_t* x) {
@@ -1081,7 +1124,7 @@ static long open_as_root(long nr, const char* host, long flags, long a, long b) 
     if (!(flags & O_PATH) && proc_maps(host)) return proc_maps_open(host, flags);
     if (!(flags & O_PATH) && proc_status(host)) return proc_status_open(host, flags);
     if (!(flags & O_PATH) && own_mountinfo(host)) return mountinfo_open(flags);
-    long r = sys(nr, AT_FDCWD, host, a, b);
+    long r = open_waits(host, flags) ? waiting(nr, AT_FDCWD, (long) host, a, b, 0, 0) : sys(nr, AT_FDCWD, host, a, b);
     if (r == -ELOOP && (flags & O_NOFOLLOW) && !(flags & O_PATH)) {
         /* A faked hard link is its file, also unfollowed (ostree's checkouts). */
         char final[PATH_MAX];
@@ -1953,38 +1996,44 @@ static int claim_stack(void) {
     return -1;
 }
 
-/* Whether the handler may wait in this call: a guest signal must interrupt it
- * then. Also the calls that leave the mask to a new program or to a handler
- * of the guest's. */
-static int may_wait(const struct ksiginfo* info) {
+#define FAULTS (1ull << (4 - 1) /* SIGILL */ | 1ull << (5 - 1) /* SIGTRAP */ | 1ull << (7 - 1) /* SIGBUS */ | \
+                1ull << (8 - 1) /* SIGFPE */ | 1ull << (11 - 1) /* SIGSEGV */)
+
+/* The calls that leave the mask to a new program or to a handler of the guest's. */
+static int hands_over(const struct ksiginfo* info) {
     if (info->code != SYS_SECCOMP || info->errno_ != TRAP_DATA) return 1; /* foreign(): accept(), a guest handler */
-    switch (info->syscall) {
-    case NR_openat: case NR_openat2: /* a FIFO, a terminal */
-    case NR_connect: case NR_sendmsg: case NR_sendto: case NR_recvfrom:
-    case NR_semop: case NR_semtimedop: case NR_msgrcv: case NR_msgsnd:
-    case NR_rt_sigsuspend: case NR_ppoll: case NR_pselect6: case NR_epoll_pwait: case NR_epoll_pwait2:
-    case NR_ioctl: /* TCSETSW drains */
-    case NR_execve: case NR_execveat:
-        return 1;
-    }
-    return 0;
+    return info->syscall == NR_execve || info->syscall == NR_execveat;
 }
 
-/* The guest's mask is back for a call that may wait, so that signals
- * interrupt it. Their handlers then run inside ours and see our pc and stack
- * as the interrupted context. For the other calls the signals stay blocked
- * (sa_mask) but the faults the guest lets in, and the kernel delivers what
- * came meanwhile when our handler returns, at the trapped syscall like a real
- * one's: Wine takes a context that is neither its kernel stack nor ARM64EC
- * code for emulated x86-64 code, and its SIGUSR1 (APCs, suspension) found
- * 64-bit Windows programs in our gadget. shortcut: the calls that may wait
- * still show our context, they would have to run on the guest's stack. */
+/* The guest's signals stay blocked (sa_mask) through an emulated call, but the
+ * faults it lets in: the kernel delivers what came meanwhile when our handler
+ * returns, at the trapped syscall like a real one's. A handler run inside
+ * ours sees our gadget and stack as the interrupted context, and Wine takes
+ * a context that is neither its kernel stack nor ARM64EC code for emulated
+ * x86-64 code: its SIGUSR1 (APCs, suspension) sent 64-bit Windows programs
+ * into our gadget. Only a call that waits lets them in, for as long as it
+ * waits (waiting()). */
 static void open_signals(const struct ksiginfo* info, const struct kucontext* uc) {
-    const uint64_t faults = 1ull << (4 - 1) /* SIGILL */ | 1ull << (5 - 1) /* SIGTRAP */ | 1ull << (7 - 1) /* SIGBUS */ |
-                            1ull << (8 - 1) /* SIGFPE */ | 1ull << (11 - 1) /* SIGSEGV */;
     uint64_t mask = uc->sigmask;
-    if (!may_wait(info)) mask |= ~(faults | SIGSYS_BIT);
+    if (!hands_over(info)) mask |= ~(FAULTS | SIGSYS_BIT);
     sys(NR_rt_sigprocmask, SIG_SETMASK, &mask, 0, 8);
+}
+
+static struct kucontext* trapped_from[STACKS]; /* the frame of the trap handled on each stack of ours */
+
+/* A syscall that may wait, with the guest's signals let in meanwhile so that
+ * they interrupt it. shortcut: their handlers still see our context then;
+ * the call would have to be made from the guest's own stack. */
+long waiting(long nr, long a, long b, long c, long d, long e, long f) {
+    char* here = (char*) __builtin_frame_address(0);
+    if (stacks == 0 || here < stacks || here >= stacks + (long) STACKS * STACK_SIZE) return sys6(nr, a, b, c, d, e, f);
+    const struct kucontext* uc = trapped_from[(here - stacks) / STACK_SIZE];
+    if (uc == 0) return sys6(nr, a, b, c, d, e, f);
+    uint64_t open = uc->sigmask & ~SIGSYS_BIT, closed = open | ~(FAULTS | SIGSYS_BIT);
+    sys(NR_rt_sigprocmask, SIG_SETMASK, &open, 0, 8);
+    long r = sys6(nr, a, b, c, d, e, f);
+    sys(NR_rt_sigprocmask, SIG_SETMASK, &closed, 0, 8);
+    return r;
 }
 
 /* On a stack of ours, which becomes the sigaltstack. Changed from here: the
@@ -1996,14 +2045,16 @@ static void on_our_stack(int sig, struct ksiginfo* info, struct kucontext* uc) {
     struct kstack ours = {stacks + (long) slot * STACK_SIZE, 0, STACK_SIZE};
     stack_switched[slot] = sys(NR_sigaltstack, &ours, &saved_stack[slot], 0, 0) == 0;
     open_signals(info, uc);
+    trapped_from[slot] = hands_over(info) ? 0 : uc;
     on_sigsys(sig, info, uc);
+    trapped_from[slot] = 0;
 }
 
 static void on_sigsys_entry(int sig, struct ksiginfo* info, struct kucontext* uc) {
     uint64_t start = stats ? ticks() : 0;
     int slot = claim_stack();
     if (slot < 0) {
-        open_signals(info, uc);
+        sys(NR_rt_sigprocmask, SIG_SETMASK, &uc->sigmask, 0, 8); /* no frame for waiting(): open throughout */
         on_sigsys(sig, info, uc);
     } else {
         burrow_call_on_stack(sig, info, uc, (void*) on_our_stack, stacks + (long) (slot + 1) * STACK_SIZE);
