@@ -1269,6 +1269,8 @@ static long add_binding(const char* guest, long g, const char* host, long h, int
  * goes with it (bwrap builds its new root in one and wants it empty). The
  * others pretend. ponytail: the directory stays until /tmp is cleared;
  * remove it at the last umount if sandboxes pile up. */
+static struct bind covered; /* the binding a tmpfs was mounted over, the last one: bwrap's /tmp */
+
 static long new_filesystem(const char* type, const char* guest, long g) {
     static unsigned made;
     char host[PATH_MAX], resolved[PATH_MAX];
@@ -1296,6 +1298,16 @@ static long new_filesystem(const char* type, const char* guest, long g) {
     at = format_unsigned(at, __atomic_add_fetch(&made, 1, __ATOMIC_RELAXED));
     r = sys(NR_mkdirat, AT_FDCWD, host, 0777, 0);
     if (r < 0) return r;
+    /* What was mounted there is covered, not gone: pivot_root() into the tmpfs
+     * shows it again below the old root. The tmpfs comes last, after the
+     * bindings below it that it covers too (see do_pivot_root()). */
+    for (int i = 0; i < cfg.bind_count; i++) {
+        if (!same(cfg.binds[i].guest, guest)) continue;
+        covered = cfg.binds[i];
+        memmove(&cfg.binds[i], &cfg.binds[i + 1], (cfg.bind_count - i - 1) * sizeof(*cfg.binds));
+        cfg.bind_count--;
+        break;
+    }
     return add_binding(guest, g, host, at - host, 1);
 }
 
@@ -1423,14 +1435,40 @@ static long do_pivot_root(const char* new_root, const char* put_old) {
     if (n == 1) return -16 /* EBUSY */;
     if (o < n || memcmp(old, to, n) != 0 || (old[n] != 0 && old[n] != '/')) return -EINVAL;
     if (o > n) {
-        int count = cfg.bind_count;
+        /* The mount at @new_root leaves its place and becomes the root: what
+         * it covered there is the old root's again, the bindings below made
+         * before it (the X sockets in /tmp, under bwrap's tmpfs) and the one
+         * it was mounted over. */
+        int count = cfg.bind_count, own = -1, moved = 0;
+        static char gone[MAX_BINDS];
+        for (int i = 0; i < count; i++)
+            if (cfg.binds[i].guest_length == n && same(cfg.binds[i].guest, to)) own = i;
         for (int i = 0; i < count; i++) {
-            const struct bind* b = &cfg.binds[i];
-            if (b->guest_length >= n && memcmp(b->guest, to, n) == 0 && (b->guest[n] == 0 || b->guest[n] == '/')) continue;
+            struct bind* b = &cfg.binds[i];
+            int inside = b->guest_length >= n && memcmp(b->guest, to, n) == 0 && (b->guest[n] == 0 || b->guest[n] == '/');
+            gone[i] = 0;
+            if (inside && (b->guest_length == n || i > own)) continue;
             if (o + b->guest_length >= (long) sizeof(below)) return -ENAMETOOLONG;
             memcpy(below, old, o);
             memcpy(below + o, b->guest, b->guest_length + 1);
             long r = add_binding(below, o + b->guest_length, b->host, b->host_length, b->walked);
+            if (r < 0) return r;
+            gone[i] = (char) inside; /* its place is below the old root now */
+            moved += inside;
+        }
+        if (moved) {
+            int kept = 0;
+            for (int i = 0; i < cfg.bind_count; i++) {
+                if (i < count && gone[i]) continue;
+                if (kept != i) memmove(&cfg.binds[kept], &cfg.binds[i], sizeof(*cfg.binds));
+                kept++;
+            }
+            cfg.bind_count = kept;
+        }
+        if (own >= 0 && covered.guest_length == n && same(covered.guest, to)) {
+            memcpy(below, old, o);
+            memcpy(below + o, to, n + 1);
+            long r = add_binding(below, o + n, covered.host, covered.host_length, covered.walked);
             if (r < 0) return r;
         }
         memcpy(root, cfg.root, cfg.root_length + 1);

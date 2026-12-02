@@ -174,6 +174,20 @@ if shutil.which("bwrap"):
                        capture_output=True, text=True)
     ok(r.returncode == 0 and r.stdout.split() == ["x"],
        "bwrap: /proc, /dev and an empty tmpfs" + (": " + r.stderr.strip() if r.returncode else ""))
+    # What is mounted below /tmp (the app binds the X sockets there) is under bwrap's own tmpfs on /tmp, and
+    # the old root's again after pivot_root(): the Steam Runtime binds /tmp/.X11-unix/X0 from it.
+    def below_tmp():
+        source = tempfile.mkdtemp(prefix="burrow-mounts.")
+        os.mkdir(source + "/sub")
+        with open(source + "/sub/file", "w") as out:
+            out.write("bound")
+        os.makedirs("/tmp/burrow-below", exist_ok=True)
+        if mount(source, "/tmp/burrow-below") != 0:
+            return False
+        return subprocess.run(base + ["--ro-bind", "/tmp/burrow-below/sub/file", "/file", "/bin/sh", "-c",
+                                      'test "$(cat /file)" = bound']).returncode == 0
+
+    ok(in_child(below_tmp), "bwrap: a file from a binding below /tmp")
     r = subprocess.run(["bwrap", "--bind", "/", "/", "/bin/true"], capture_output=True, text=True)
     ok(r.returncode == 0, "bwrap: the whole root bound" + (": " + r.stderr.strip() if r.returncode else ""))
 
