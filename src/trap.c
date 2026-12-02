@@ -1195,6 +1195,10 @@ static int readable_sysfs_dir(const char* host) {
 static long do_access(long dirfd, const char* path, long mode, long flags) {
     char host[PATH_MAX];
     long fd, r = host_fd(dirfd, path, !(flags & AT_SYMLINK_NOFOLLOW), host, &fd);
+    /* /proc/self/ns/user, by which Chrome tells a kernel with user namespaces: clone() into one works here (do_clone()). */
+    if (r == -ENOENT && path != 0 && !(mode & 3) && starts_with(path, "/proc/") && length_of(path) > 8 &&
+        same(path + length_of(path) - 8, "/ns/user"))
+        return 0;
     if (r < 0) return r;
     if (fd >= 0) {
         r = sys(NR_faccessat2, fd, "", mode, (flags & ~AT_SYMLINK_NOFOLLOW) | AT_EMPTY_PATH);
@@ -1204,6 +1208,9 @@ static long do_access(long dirfd, const char* path, long mode, long flags) {
         if (r == -EACCES && !(mode & 3 /* W_OK | X_OK */) && proc_file(host) >= 0) return 0;
     }
     if (r == -EACCES && !(mode & 2 /* W_OK */) && readable_sysfs_dir(host)) return 0;
+    /* /proc/self/ns/user, by which Chrome tells a kernel with user namespaces: clone() into one works here (do_clone()). */
+    long n = length_of(host);
+    if (r == -ENOENT && !(mode & 3) && starts_with(host, "/proc/") && n > 8 && same(host + n - 8, "/ns/user")) return 0;
     return r;
 }
 
@@ -1238,13 +1245,16 @@ static long do_unshare(long flags) {
 /* clone() into new namespaces, as bwrap starts its sandbox: the kernel
  * refuses an app (and this phone's has no user namespaces at all). The child
  * is made without them and may mount and chroot as after unshare(). Only a
- * fork: a child on a stack of its own would return from our handler there. */
-static long do_clone(const uint64_t* x) {
-    if ((x[0] & 0x100 /* CLONE_VM */) || x[1] != 0) return -EPERM;
+ * fork, not a thread: its memory is its own. */
+static long do_clone(uint64_t* x) {
+    if (x[0] & 0x100 /* CLONE_VM */) return -EPERM;
     int own = own_namespace;
     if (x[0] & (0x00020000 /* CLONE_NEWNS */ | 0x10000000 /* CLONE_NEWUSER */)) own_namespace = 1;
     long r = sys6(NR_clone, (long) (x[0] & ~(uint64_t) CLONE_NAMESPACES), 0, (long) x[2], (long) x[3], (long) x[4], 0);
     if (r != 0) own_namespace = own; /* the parent, or no child */
+    /* The child is a copy on our stack still: it returns from the handler onto
+     * the stack clone() was given (Chrome's ForkWithFlags()), sp is next to the registers. */
+    if (r == 0 && x[1] != 0) x[31] = x[1];
     return r;
 }
 
@@ -1701,7 +1711,7 @@ static long emulate(long nr, const uint64_t* x) {
     case 41 /* pivot_root */: return do_pivot_root((const char*) x[0], (const char*) x[1]);
     case NR_umount2: return do_umount((const char*) x[0]);
     case NR_unshare: return do_unshare((long) x[0]);
-    case NR_clone: return do_clone(x);
+    case NR_clone: return do_clone((uint64_t*) x);
     case NR_mprotect:
         if (x[2]==EXEC_STACK) return managed_forget_all() ? do_mprotect(x) : -EAGAIN;
         {
