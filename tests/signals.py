@@ -48,6 +48,38 @@ if pid == 0:
 status = os.waitpid(pid, 0)[1]
 ok(os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0,
    "a mask with SIGSYS from a signal frame (FEX's handler) leaves SIGSYS unblocked, the rest blocked")
+# The calls that wait are still interrupted by a signal: an open() of a FIFO, a recvfrom() on an empty socket.
+import socket
+import tempfile
+
+
+def interrupted(wait):
+    pid = os.fork()
+    if pid == 0:
+        signal.signal(signal.SIGALRM, lambda *a: os._exit(0))
+        signal.setitimer(signal.ITIMER_REAL, 0.3)
+        wait()
+        os._exit(1)
+    return os.waitpid(pid, 0)[1] == 0
+
+
+fifo = tempfile.mkdtemp() + "/fifo"
+os.mkfifo(fifo)
+ok(interrupted(lambda: open(fifo)), "a signal interrupts open() of a FIFO")
+pair = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+ok(interrupted(lambda: pair[0].recvfrom(16)), "a signal interrupts recvfrom()")
+a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+a.sendmsg([b"hello ", b"world"])
+ok(b.recv(32) == b"hello world", "sendmsg() of several buffers arrives whole")
+a.send(b"abc")
+b.setblocking(False)
+ok(b.recv(3, socket.MSG_WAITALL) == b"abc", "recv(MSG_WAITALL) on a non-blocking socket reads what is there")
+try:
+    b.recv(3, socket.MSG_WAITALL)
+    ok(False, "recv(MSG_WAITALL) on an empty non-blocking socket: EAGAIN")
+except BlockingIOError:
+    ok(True, "recv(MSG_WAITALL) on an empty non-blocking socket: EAGAIN")
+
 signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGSYS])
 ok(signal.SIGSYS not in signal.pthread_sigmask(signal.SIG_BLOCK, []), "sigprocmask does not block SIGSYS")
 sys.exit(1 if fails else 0)

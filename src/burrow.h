@@ -33,7 +33,8 @@
 #endif
 
 #define PATH_MAX 4096
-#define MAX_BINDS 128 /* bwrap's sandboxes (Flatpak) bind a few dozen */
+#define MAX_BINDS 384 /* bwrap's sandboxes: Flatpak binds a few dozen, the Steam Runtime a few hundred */
+#define MAX_KEEPS 16 /* guest paths that stay where they are in every new root (-k) */
 #define MAX_GROUPS 32
 /* SECCOMP_RET_DATA of Burrow's filter, seen as si_errno: tells our traps
  * from those of the guest's own filters and of Android's. */
@@ -55,8 +56,8 @@ enum {
     NR_getpid = 172, NR_getuid = 174, NR_geteuid = 175, NR_getgid = 176, NR_getegid = 177, NR_gettid = 178,
     NR_socket = 198, NR_bind = 200, NR_connect = 203, NR_getsockname = 204, NR_getpeername = 205, NR_sendto = 206, NR_recvfrom = 207, NR_getsockopt = 209, NR_sendmsg = 211, NR_munmap = 215, NR_execve = 221, NR_mmap = 222, NR_mprotect = 226,
     NR_renameat2 = 276, NR_seccomp = 277, NR_execveat = 281, NR_statx = 291, NR_openat2 = 437,
-    NR_clone3 = 435, NR_faccessat2 = 439, NR_fchmodat2 = 452, NR_process_vm_readv = 270,
-    NR_umount2 = 39, NR_mount = 40, NR_unshare = 97, NR_open_tree = 428, NR_move_mount = 429, NR_fsopen = 430,
+    NR_clone = 220, NR_clone3 = 435, NR_faccessat2 = 439, NR_fchmodat2 = 452, NR_process_vm_readv = 270,
+    NR_set_robust_list = 99, NR_get_robust_list = 100, NR_umount2 = 39, NR_mount = 40, NR_unshare = 97, NR_open_tree = 428, NR_move_mount = 429, NR_fsopen = 430,
     NR_fsconfig = 431, NR_fsmount = 432, NR_fspick = 433, NR_mount_setattr = 442,
     NR_shmget = 194, NR_shmctl = 195, NR_shmat = 196, NR_shmdt = 197, NR_msgget = 186, NR_msgctl = 187,
     NR_msgrcv = 188, NR_msgsnd = 189, NR_semget = 190, NR_semctl = 191, NR_semtimedop = 192, NR_semop = 193,
@@ -64,7 +65,7 @@ enum {
 
 enum {
     EPERM = 1, ENOENT = 2, ESRCH = 3, EINTR = 4, EIO = 5, E2BIG = 7, ENOEXEC = 8, EBADF = 9, ENOMEM = 12, EACCES = 13,
-    EFAULT = 14, EXDEV = 18, ENOTDIR = 20, EISDIR = 21, EINVAL = 22, ERANGE = 34, ENAMETOOLONG = 36, ENOSYS = 38,
+    EAGAIN = 11, EFAULT = 14, EXDEV = 18, ENOTDIR = 20, EISDIR = 21, EINVAL = 22, ERANGE = 34, ENAMETOOLONG = 36, ENOSYS = 38,
     ELOOP = 40,
 };
 
@@ -184,6 +185,8 @@ struct bind {
 enum { RUID, EUID, SUID, FSUID, RGID, EGID, SGID, FSGID, ID_COUNT };
 
 struct config {
+    uint64_t robust_socket_ino, robust_gate_ino;
+    int robust; /* opted-in session under the exit supervisor */
     char root[512]; /* the rootfs, a host path without symlinks */
     long root_length;
     char root_alias[512]; /* the same directory under /data/data (or /data/user/0) */
@@ -191,6 +194,8 @@ struct config {
     char self[512]; /* Burrow's binary */
     struct bind binds[MAX_BINDS];
     int bind_count;
+    struct bind keeps[MAX_KEEPS]; /* -k: bound again at the same path after chroot() and pivot_root() */
+    int keep_count;
     uint32_t real_uid, real_gid;
     uint32_t ids[ID_COUNT]; /* the guest's, emulated; atomic */
     uint32_t groups[MAX_GROUPS]; /* its supplementary groups, emulated */
@@ -251,6 +256,10 @@ long guest_absolute(long dirfd, const char* path, char* out);
 long to_host(const char* guest, int follow, char* host, char* resolved);
 long host_path(long dirfd, const char* path, int follow, char* host);
 long host_to_guest(const char* host, char* out, long size);
+void note_path(const char* host, const char* guest);
+long waiting(long nr, long a, long b, long c, long d, long e, long f);
+int open_waits(const char* host, long flags);
+int guest_walked(const char* resolved_guest);
 /* Records this process's root after chroot(), for /proc/<pid>/root in other processes. */
 void record_root(void);
 /* Whether the guest sees the host path @host (in the root or a binding). */
@@ -262,11 +271,19 @@ long host_fd(long dirfd, const char* path, int follow, char* host, long* fd);
 /* openat() in one walk, when the kernel resolves the path as we would: a
  * plain path and no symlink. -ELOOP, -EINVAL (openat2() is stricter) and
  * -EACCES (the fake root's permissions) mean taking to_host()'s way. */
-long open_direct(long dirfd, const char* path, long flags, long mode);
+long open_direct(const char* guest, long flags, long mode);
 
 /* trap.c */
 void install_handler(void);
 long install_filter(void);
+int robust_read(long tid, uintptr_t remote, void *local, size_t bytes);
+long robust_registration(long nr, const uint64_t *args);
+void robust_supervisor_exit(long tid);
+void managed_owner_died(long tid, uintptr_t node, uintptr_t word);
+int managed_forget_all(void);
+void managed_page_size(unsigned long size);
+long managed_vm_call(long nr, const uint64_t *args);
+long managed_exec_private(const uint64_t *args);
 long emulate_execve(long dirfd, const char* path, char* const* argv, char* const* envp, long flags);
 
 /* Statistics (-s): Burrow's own steps, counted past the syscalls. */
@@ -280,6 +297,7 @@ long emulate_sysv(long nr, const uint64_t* x);
 /* procfs.c: the files of /proc that Android refuses, made up. */
 int proc_file(const char* host); /* its index, -1 if none */
 long proc_open(int which, long flags);
+long steam_tcp_open(const char* guest, long flags);
 void proc_rewind(long fd); /* lseek(fd, 0, SEEK_SET): a made-up file's content made again */
 int proc_maps(const char* host); /* 1 for /proc/<pid>/maps */
 long proc_maps_open(const char* host, long flags);
@@ -294,6 +312,8 @@ long proc_statx(struct kstatx* stx);
 int l2s_stat(const char* host, struct kstat* st);
 int l2s_statx(const char* host, long flags, long mask, struct kstatx* stx);
 long l2s_link(const char* old, const char* new);
+long rename_as_root(const char* from, const char* to, long flags);
+long l2s_rename(const char* from, const char* to, long flags);
 long l2s_unlinked(const char* host);
 int l2s_target(const char* t); /* whether the symlink content @t names a faked hard link */
 int l2s_file(const char* host, char* final); /* the file of the faked hard link @host, if it is one */

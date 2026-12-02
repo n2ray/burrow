@@ -28,8 +28,10 @@ static const uint16_t trapped[] = {
     NR_execve, NR_renameat2, NR_execveat, NR_statx, NR_openat2, NR_faccessat2, NR_fchmodat2, NR_sendmsg,
     NR_sendto, NR_recvfrom, NR_getsockname, NR_getpeername, NR_shmget, NR_shmctl, NR_shmat, NR_shmdt, NR_chroot,
     NR_semget, NR_semctl, NR_semtimedop, NR_semop, NR_msgget, NR_msgctl, NR_msgrcv, NR_msgsnd,
+    NR_mmap, NR_munmap, 216 /* mremap */, 233 /* madvise */, NR_mprotect,
+    NR_set_robust_list, NR_get_robust_list,
     NR_clone3, /* ENOSYS, as under Android: CLONE_CLEAR_SIGHAND would drop our handler */
-    NR_mount, NR_umount2, NR_unshare,
+    NR_mount, NR_umount2, NR_unshare, 41 /* pivot_root */,
     /* ENOSYS: the new mount API takes paths we would not translate (libglnx,
      * Flatpak's, opened the host's root with open_tree()), and falls back. */
     NR_open_tree, NR_move_mount, NR_fsopen, NR_fsconfig, NR_fsmount, NR_fspick, NR_mount_setattr,
@@ -43,12 +45,18 @@ struct sock_filter {
 
 #define LD_ABS 0x20 /* BPF_LD | BPF_W | BPF_ABS */
 #define JEQ 0x15    /* BPF_JMP | BPF_JEQ | BPF_K */
+#define JGE 0x35    /* BPF_JMP | BPF_JGE | BPF_K */
+#define JSET 0x45   /* BPF_JMP | BPF_JSET | BPF_K */
+/* CLONE_NEWTIME, NEWNS, NEWCGROUP, NEWUTS, NEWIPC, NEWUSER, NEWPID, NEWNET */
+#define CLONE_NAMESPACES 0x7e020080u
 #define RET 0x06    /* BPF_RET | BPF_K */
 #define RET_ALLOW 0x7fff0000u
 #define RET_TRAP 0x00030000u
 #define RET_ERRNO 0x00050000u
 #define AUDIT_ARCH_AARCH64 0xc00000b7u
 #define DRM_IOCTL_VERSION 0xc0406400u
+#define SIOCGIFNAME 0x8910u
+#define SIOCGIFCOUNT 0x8938u
 #define EXEC_STACK 0x01000007u /* PROT_READ | PROT_WRITE | PROT_EXEC | PROT_GROWSDOWN */
 #define N_TRAPPED (sizeof(trapped) / sizeof(*trapped))
 #define TCGETS 0x5401u
@@ -62,7 +70,7 @@ struct sock_filter {
 
 long install_filter(void) {
     uint64_t gadget = (uint64_t) burrow_gadget;
-    struct sock_filter f[10 + N_TRAPPED + 70];
+    struct sock_filter f[10 + N_TRAPPED + 82];
     int i = 0;
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 4}; /* arch */
     f[i++] = (struct sock_filter){JEQ, 1, 0, AUDIT_ARCH_AARCH64};
@@ -110,14 +118,17 @@ long install_filter(void) {
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ERRNO | 0};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
     /* ioctl(DRM_IOCTL_VERSION): the render node is KGSL, see do_drm_version().
-     * The termios2 ioctls (glibc 2.42+): Android's SELinux refuses them, see do_termios2(). */
-    f[i++] = (struct sock_filter){JEQ, 0, 8, NR_ioctl};
+     * The termios2 ioctls (glibc 2.42+): Android's SELinux refuses them, see do_termios2().
+     * The interface ioctls (SIOCGIFNAME up to SIOCGIFCOUNT), see do_interface(). */
+    f[i++] = (struct sock_filter){JEQ, 0, 10, NR_ioctl};
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 24}; /* args[1], low half */
-    f[i++] = (struct sock_filter){JEQ, 4, 0, DRM_IOCTL_VERSION};
-    f[i++] = (struct sock_filter){JEQ, 3, 0, TCGETS2};
-    f[i++] = (struct sock_filter){JEQ, 2, 0, TCSETS2};
-    f[i++] = (struct sock_filter){JEQ, 1, 0, TCSETSW2};
-    f[i++] = (struct sock_filter){JEQ, 0, 1, TCSETSF2};
+    f[i++] = (struct sock_filter){JEQ, 6, 0, DRM_IOCTL_VERSION};
+    f[i++] = (struct sock_filter){JEQ, 5, 0, TCGETS2};
+    f[i++] = (struct sock_filter){JEQ, 4, 0, TCSETS2};
+    f[i++] = (struct sock_filter){JEQ, 3, 0, TCSETSW2};
+    f[i++] = (struct sock_filter){JEQ, 2, 0, TCSETSF2};
+    f[i++] = (struct sock_filter){JGE, 0, 2, SIOCGIFNAME};
+    f[i++] = (struct sock_filter){JGE, 1, 0, SIOCGIFCOUNT + 1};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_TRAP | TRAP_DATA};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
     /* The waits that swap in a signal mask, only with one (see wait_masked()). */
@@ -134,6 +145,12 @@ long install_filter(void) {
         f[i++] = (struct sock_filter){RET, 0, 0, RET_TRAP | TRAP_DATA};
         f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
     }
+    /* clone() into new namespaces only, see do_clone(). */
+    f[i++] = (struct sock_filter){JEQ, 0, 3, NR_clone};
+    f[i++] = (struct sock_filter){LD_ABS, 0, 0, 16}; /* args[0], low half */
+    f[i++] = (struct sock_filter){JSET, 0, 1, CLONE_NAMESPACES};
+    f[i++] = (struct sock_filter){RET, 0, 0, RET_TRAP | TRAP_DATA};
+    f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
     /* mprotect() of an executable stack only, see do_mprotect(). */
     f[i++] = (struct sock_filter){JEQ, 0, 3, NR_mprotect};
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 32}; /* args[2], low half */
@@ -285,6 +302,10 @@ static void foreign(int sig, struct ksiginfo* info, struct kucontext* uc) {
         /* Android's app policy traps with a bare SECCOMP_RET_TRAP. */
         uint64_t* x = uc->mcontext.regs;
         switch (info->syscall) {
+        case NR_set_robust_list:
+        case NR_get_robust_list:
+            x[0] = cfg.robust ? (uint64_t)robust_registration(info->syscall, x) : (uint64_t)-ENOSYS;
+            break;
         case 202: /* accept: apps must use accept4 (Xwayland does not) */
             x[0] = (uint64_t) sys(242 /* accept4 */, x[0], x[1], x[2], 0);
             break;
@@ -590,11 +611,11 @@ static int dns_address(const char* addr, long length, char* out) {
 static long do_socket_path(long nr, long fd, const char* addr, long length) {
     char un[110];
     long un_length, dir;
-    if (nr == NR_connect && dns_address(addr, length, un)) return sys(nr, fd, un, 16, 0);
+    if (nr == NR_connect && dns_address(addr, length, un)) return waiting(nr, fd, (long) un, 16, 0, 0, 0);
     long r = socket_address(addr, length, nr == NR_connect, un, &un_length, &dir);
     if (r < 0) return r;
-    if (r == 0) return sys(nr, fd, addr, length, 0);
-    r = sys(nr, fd, un, un_length, 0);
+    if (r == 0) return nr == NR_connect ? waiting(nr, fd, (long) addr, length, 0, 0, 0) : sys(nr, fd, addr, length, 0);
+    r = nr == NR_connect ? waiting(nr, fd, (long) un, un_length, 0, 0, 0) : sys(nr, fd, un, un_length, 0);
     if (dir >= 0) sys(NR_close, dir, 0, 0, 0);
     return r;
 }
@@ -608,6 +629,37 @@ struct kmsghdr {
     size_t controllen;
     int flags;
 };
+
+#define MSG_DONTWAIT 0x40
+#define MSG_WAITALL 0x100
+#define O_NONBLOCK 04000
+
+long waiting(long nr, long a, long b, long c, long d, long e, long f);
+
+/* Whether a call on the socket @fd with @flags waits when it cannot go on. */
+static int socket_waits(long fd, long flags) {
+    return !(flags & MSG_DONTWAIT) && !(sys(NR_fcntl, fd, 3 /* F_GETFL */, 0, 0) & O_NONBLOCK);
+}
+
+/* sendmsg() that lets the guest's signals in only if it has to wait: first
+ * without waiting, then what a stream socket did not take. */
+static long send_message(long fd, const struct kmsghdr* m, long flags) {
+    long r = sys(NR_sendmsg, fd, m, flags | MSG_DONTWAIT, 0);
+    if (r == -EAGAIN) return socket_waits(fd, flags) ? waiting(NR_sendmsg, fd, (long) m, flags, 0, 0, 0) : r;
+    if (r < 0 || m == 0 || m->iovlen > 64 || !socket_waits(fd, flags)) return r;
+    struct { char* base; size_t length; } rest[64];
+    const struct { char* base; size_t length; }* iov = m->iov;
+    size_t skip = (size_t) r, n = 0;
+    for (size_t i = 0; i < m->iovlen; i++) {
+        if (skip >= iov[i].length) { skip -= iov[i].length; continue; }
+        rest[n].base = iov[i].base + skip, rest[n].length = iov[i].length - skip;
+        skip = 0, n++;
+    }
+    if (n == 0) return r;
+    struct kmsghdr more = {m->name, m->namelen, rest, n, 0, 0, 0}; /* the control data went with the first part */
+    long w = waiting(NR_sendmsg, fd, (long) &more, flags, 0, 0, 0);
+    return w < 0 ? r : r + w;
+}
 
 /* sendmsg(): SCM_CREDENTIALS must carry the real ids (D-Bus and X11 clients
  * send their own, which are fake), and a datagram's destination path the
@@ -651,20 +703,74 @@ static long do_sendmsg(long fd, const struct kmsghdr* m, long flags) {
             copy.namelen = (uint32_t) un_length;
         }
     }
-    long r = sys(NR_sendmsg, fd, changed ? &copy : m, flags, 0);
+    long r = send_message(fd, changed ? &copy : m, flags);
     if (dir >= 0) sys(NR_close, dir, 0, 0, 0);
     return r;
+}
+
+/* sendto() to @to, as send_message(). */
+/* A network namespace of its own, pretended like the others (see do_unshare()):
+ * the host's loopback stays, already up. bwrap --unshare-net (Glycin's image
+ * loaders, behind every GTK file manager) brings "lo" up over a route netlink
+ * socket, which Android refuses an app to bind or send on: in such a process
+ * both succeed, and its requests are acknowledged. exec() forgets it. */
+static int own_network;
+#define AF_NETLINK 16
+#define NLMSG_ERROR 2
+#define NLM_F_ACK 4
+/* ponytail: one request at a time, per process: bwrap's is the only caller known. A table by fd if two threads ever do this. */
+static struct {
+    long fd;
+    uint32_t request[4]; /* its nlmsghdr: length, type and flags, sequence, port */
+} netlink_ack = {-1, {0}};
+
+static int to_netlink(const char* address, long length) {
+    return own_network && address != 0 && length >= 2 && *(const uint16_t*) address == AF_NETLINK;
+}
+
+static long netlink_bind(const uint64_t* x) {
+    long r = sys(NR_bind, x[0], x[1], x[2], 0);
+    return r == -EACCES ? 0 : r;
+}
+
+static long netlink_send(const uint64_t* x) {
+    long r = sys6(NR_sendto, (long) x[0], (long) x[1], (long) x[2], (long) x[3], (long) x[4], (long) x[5]);
+    const uint32_t* request = (const uint32_t*) x[1];
+    if (r != -EACCES || request == 0 || x[2] < 16 || !((request[1] >> 16) & NLM_F_ACK)) return r;
+    netlink_ack.fd = (long) x[0];
+    memcpy(netlink_ack.request, request, 16);
+    return (long) x[2];
+}
+
+/* The kernel's answer to a request that was carried out: NLMSG_ERROR with error 0 and the request's header. */
+static long netlink_receive(const uint64_t* x) {
+    uint32_t answer[9] = {36, NLMSG_ERROR, netlink_ack.request[2], netlink_ack.request[3], 0};
+    memcpy(answer + 5, netlink_ack.request, 16);
+    netlink_ack.fd = -1;
+    long n = x[2] < sizeof(answer) ? (long) x[2] : (long) sizeof(answer);
+    if (x[1] == 0) return -EFAULT;
+    memcpy((void*) x[1], answer, (unsigned long) n);
+    return n;
+}
+
+static long send_to(const uint64_t* x, const char* to, long to_length) {
+    long fd = (long) x[0], size = (long) x[2], flags = (long) x[3];
+    long r = sys6(NR_sendto, fd, (long) x[1], size, flags | MSG_DONTWAIT, (long) to, to_length);
+    if (r == -EAGAIN) return socket_waits(fd, flags) ? waiting(NR_sendto, fd, (long) x[1], size, flags, (long) to, to_length) : r;
+    if (r < 0 || r >= size || !socket_waits(fd, flags)) return r;
+    long w = waiting(NR_sendto, fd, (long) x[1] + r, size - r, flags, (long) to, to_length);
+    return w < 0 ? r : r + w;
 }
 
 static long do_sendto(const uint64_t* x) {
     char un[110];
     long un_length, dir;
-    if (dns_address((const char*) x[4], (long) x[5], un))
-        return sys6(NR_sendto, (long) x[0], (long) x[1], (long) x[2], (long) x[3], (long) un, 16);
+    if (to_netlink((const char*) x[4], (long) x[5])) return netlink_send(x);
+    if (dns_address((const char*) x[4], (long) x[5], un)) return send_to(x, un, 16);
     long r = socket_address((const char*) x[4], (long) x[5], 1, un, &un_length, &dir);
     if (r < 0) return r;
-    if (r == 0) return sys6(NR_sendto, (long) x[0], (long) x[1], (long) x[2], (long) x[3], (long) x[4], (long) x[5]);
-    r = sys6(NR_sendto, (long) x[0], (long) x[1], (long) x[2], (long) x[3], (long) un, un_length);
+    if (r == 0) return send_to(x, (const char*) x[4], (long) x[5]);
+    r = send_to(x, un, un_length);
     if (dir >= 0) sys(NR_close, dir, 0, 0, 0);
     return r;
 }
@@ -672,7 +778,18 @@ static long do_sendto(const uint64_t* x) {
 /* recvfrom(): answers of the DNS proxy come from the nameserver, else
  * resolvers (glibc's, c-ares) drop them. */
 static long do_recvfrom(const uint64_t* x) {
-    long r = sys6(NR_recvfrom, (long) x[0], (long) x[1], (long) x[2], (long) x[3], (long) x[4], (long) x[5]);
+    if (netlink_ack.fd >= 0 && netlink_ack.fd == (long) x[0]) return netlink_receive(x);
+    /* Without waiting first; MSG_WAITALL would take a part of what it is to wait for. */
+    long r;
+    if (x[3] & MSG_WAITALL) {
+        r = socket_waits((long) x[0], (long) x[3])
+                ? waiting(NR_recvfrom, (long) x[0], (long) x[1], (long) x[2], (long) x[3], (long) x[4], (long) x[5])
+                : sys6(NR_recvfrom, (long) x[0], (long) x[1], (long) x[2], (long) x[3], (long) x[4], (long) x[5]);
+    } else {
+        r = sys6(NR_recvfrom, (long) x[0], (long) x[1], (long) x[2], (long) x[3] | MSG_DONTWAIT, (long) x[4], (long) x[5]);
+        if (r == -EAGAIN && socket_waits((long) x[0], (long) x[3]))
+            r = waiting(NR_recvfrom, (long) x[0], (long) x[1], (long) x[2], (long) x[3], (long) x[4], (long) x[5]);
+    }
     char* from = (char*) x[4];
     if (r < 0 || cfg.dns_port == 0 || from == 0 || x[5] == 0 || *(const uint32_t*) x[5] < 8 ||
         *(const uint16_t*) from != AF_INET)
@@ -762,7 +879,21 @@ static long do_termios2(const uint64_t* x) {
         return 0;
     }
     memcpy(t, (const void*) x[2], 44);
-    return sys(NR_ioctl, x[0], cmd == TCSETS2 ? TCSETS : cmd == TCSETSW2 ? TCSETSW : TCSETSF, t, 0);
+    if (cmd == TCSETS2) return sys(NR_ioctl, x[0], TCSETS, t, 0);
+    return waiting(NR_ioctl, (long) x[0], cmd == TCSETSW2 ? TCSETSW : TCSETSF, (long) t, 0, 0, 0); /* drains first */
+}
+
+/* The interface ioctls (if_nametoindex(), getifaddrs() helpers): Android's
+ * SELinux allows an app these on an internet socket only, and glibc asks on a
+ * Unix one where it can. Asked again on a socket that may. */
+static long do_interface(const uint64_t* x) {
+    long r = sys(NR_ioctl, x[0], x[1], x[2], 0);
+    if (r != -EACCES) return r;
+    long s = sys(NR_socket, 2 /* AF_INET */, 2 /* SOCK_DGRAM */ | O_CLOEXEC, 0, 0);
+    if (s < 0) return r;
+    long again = sys(NR_ioctl, s, x[1], x[2], 0);
+    sys(NR_close, s, 0, 0, 0);
+    return again;
 }
 
 static long do_drm_version(const uint64_t* x) {
@@ -1002,10 +1133,71 @@ static void relock_dir(const char* dir, uint32_t mode) {
         r_;                                                \
     })
 
+/* /proc/self/mountinfo of a process that mounts (see do_unshare()): the
+ * bindings as the mounts they stand for, which the kernel's list knows nothing
+ * of. bwrap looks every bind mount it made up there, to mount it again with
+ * its flags. */
+static int own_mountinfo(const char* host);
+
+static char* mount_field(char* at, const char* end, const char* path) {
+    for (; *path != 0 && at + 5 < end; path++) {
+        unsigned char c = (unsigned char) *path;
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\\') {
+            *at++ = '\\';
+            *at++ = (char) ('0' + (c >> 6));
+            *at++ = (char) ('0' + ((c >> 3) & 7));
+            *at++ = (char) ('0' + (c & 7));
+        } else {
+            *at++ = (char) c;
+        }
+    }
+    return at;
+}
+
+static long mountinfo_open(long flags) {
+    long fd = sys(279 /* memfd_create */, "burrow-mountinfo", (flags & O_CLOEXEC) ? 1 : 0, 0, 0);
+    if (fd < 0) return fd;
+    char line[PATH_MAX + 128];
+    static const char first[] = "1 0 0:1 / / rw,relatime - rootfs rootfs rw\n";
+    sys(64 /* write */, fd, first, sizeof(first) - 1, 0);
+    for (int i = 0; i < cfg.bind_count; i++) {
+        const struct bind* b = &cfg.binds[i];
+        int parent = -1;
+        for (int k = 0; k < cfg.bind_count; k++) {
+            const struct bind* p = &cfg.binds[k];
+            if (k != i && p->guest_length < b->guest_length && memcmp(p->guest, b->guest, p->guest_length) == 0 &&
+                b->guest[p->guest_length] == '/' && (parent < 0 || p->guest_length > cfg.binds[parent].guest_length))
+                parent = k;
+        }
+        char* at = format_unsigned(line, (unsigned long) i + 2);
+        *at++ = ' ';
+        at = format_unsigned(at, (unsigned long) parent + 2);
+        at = (char*) memcpy(at, " 0:", 3) + 3;
+        at = format_unsigned(at, (unsigned long) i + 2);
+        at = (char*) memcpy(at, " / ", 3) + 3;
+        at = mount_field(at, line + sizeof(line) - 40, b->guest);
+        at = (char*) memcpy(at, " rw,relatime - bind bind rw\n", 28) + 28;
+        sys(64 /* write */, fd, line, at - line, 0);
+    }
+    sys(NR_lseek, fd, 0, 0 /* SEEK_SET */, 0);
+    return fd;
+}
+
+/* The id maps of a user namespace, which a kernel without them does not
+ * have: bwrap writes them for the namespace clone() pretended, and the ids
+ * are made up anyway. */
+static int id_map(const char* host) {
+    if (!starts_with(host, "/proc/")) return 0;
+    long n = length_of(host);
+    return (n > 8 && same(host + n - 8, "/uid_map")) || (n > 8 && same(host + n - 8, "/gid_map")) ||
+           (n > 10 && same(host + n - 10, "/setgroups"));
+}
+
 static long open_as_root(long nr, const char* host, long flags, long a, long b) {
     if (!(flags & O_PATH) && proc_maps(host)) return proc_maps_open(host, flags);
     if (!(flags & O_PATH) && proc_status(host)) return proc_status_open(host, flags);
-    long r = sys(nr, AT_FDCWD, host, a, b);
+    if (!(flags & O_PATH) && own_mountinfo(host)) return mountinfo_open(flags);
+    long r = open_waits(host, flags) ? waiting(nr, AT_FDCWD, (long) host, a, b, 0, 0) : sys(nr, AT_FDCWD, host, a, b);
     if (r == -ELOOP && (flags & O_NOFOLLOW) && !(flags & O_PATH)) {
         /* A faked hard link is its file, also unfollowed (ostree's checkouts). */
         char final[PATH_MAX];
@@ -1013,6 +1205,7 @@ static long open_as_root(long nr, const char* host, long flags, long a, long b) 
     }
     int proc = r == -EACCES && !(flags & O_PATH) ? proc_file(host) : -1;
     if (proc >= 0) return proc_open(proc, flags);
+    if (r == -ENOENT && id_map(host)) return sys(NR_openat, AT_FDCWD, "/dev/null", flags & ~(long) (O_CREAT | O_EXCL), 0);
     if (r != -EACCES || id(FSUID) != 0 || (flags & O_PATH)) return r;
     struct kstat st;
     if ((flags & O_CREAT) && sys(NR_newfstatat, AT_FDCWD, host, &st, AT_SYMLINK_NOFOLLOW) == -ENOENT) {
@@ -1086,8 +1279,54 @@ static int own_namespace;
 
 static int may_mount(void) { return id(EUID) == 0 || own_namespace; }
 
+/* note_path() of the directory @fd, opened by the guest path @guest in a process that mounts. */
+static void note_opened(long fd, const char* guest) {
+    if (!own_namespace) return;
+    char link[32] = "/proc/self/fd/", host[PATH_MAX];
+    format_unsigned(link + 14, (unsigned long) fd);
+    long n = sys(NR_readlinkat, AT_FDCWD, link, host, PATH_MAX - 1);
+    if (n <= 0 || host[0] != '/') return;
+    host[n] = 0;
+    note_path(host, guest);
+}
+
+static int own_mountinfo(const char* host) {
+    long n = length_of(host);
+    return own_namespace && starts_with(host, "/proc/") && n > 10 && same(host + n - 10, "/mountinfo");
+}
+
 static long do_unshare(long flags) {
     if (flags & (0x00020000 /* CLONE_NEWNS */ | 0x10000000 /* CLONE_NEWUSER */)) own_namespace = 1;
+    if (flags & 0x40000000 /* CLONE_NEWNET */) own_network = 1;
+    return 0;
+}
+
+/* clone() into new namespaces, as bwrap starts its sandbox: the kernel
+ * refuses an app (and this phone's has no user namespaces at all). The child
+ * is made without them and may mount and chroot as after unshare(). Only a
+ * fork: a child on a stack of its own would return from our handler there. */
+static long do_clone(const uint64_t* x) {
+    if ((x[0] & 0x100 /* CLONE_VM */) || x[1] != 0) return -EPERM;
+    int own = own_namespace, network = own_network;
+    if (x[0] & (0x00020000 /* CLONE_NEWNS */ | 0x10000000 /* CLONE_NEWUSER */)) own_namespace = 1;
+    if (x[0] & 0x40000000 /* CLONE_NEWNET */) own_network = 1;
+    long r = sys6(NR_clone, (long) (x[0] & ~(uint64_t) CLONE_NAMESPACES), 0, (long) x[2], (long) x[3], (long) x[4], 0);
+    if (r != 0) own_namespace = own, own_network = network; /* the parent, or no child */
+    return r;
+}
+
+/* The file behind /proc/self/fd/N, the host path @host: its own host path,
+ * in place. bwrap 0.13 names both ends of a bind mount this way. */
+static long behind_fd(char* host) {
+    if (!starts_with(host, "/proc/")) return 0;
+    long fd = sys(NR_openat, AT_FDCWD, host, O_PATH | O_CLOEXEC, 0);
+    if (fd < 0) return fd;
+    char link[32] = "/proc/self/fd/";
+    format_unsigned(link + 14, (unsigned long) fd);
+    long n = sys(NR_readlinkat, AT_FDCWD, link, host, PATH_MAX - 1);
+    sys(NR_close, fd, 0, 0, 0);
+    if (n <= 0 || host[0] != '/') return -ENOENT;
+    host[n] = 0;
     return 0;
 }
 
@@ -1099,6 +1338,11 @@ static long mount_point(const char* target, char* guest) {
     long r = guest_absolute(AT_FDCWD, target, absolute);
     if (r >= 0) r = to_host(absolute, 1, host, guest);
     if (r < 0) return r;
+    if (starts_with(guest, "/proc/")) {
+        r = behind_fd(host);
+        if (r >= 0) r = host_to_guest(host, guest, PATH_MAX);
+        if (r < 0) return r;
+    }
     long n = length_of(guest);
     if (n > 1 && guest[n - 1] == '/') guest[--n] = 0;
     return n;
@@ -1138,13 +1382,68 @@ static long add_binding(const char* guest, long g, const char* host, long h, int
  * recursive one takes the bindings below its source along, as the kernel
  * takes the mounts: Flatpak binds /dev and /sys whole, and the GPU's render
  * node and sysfs entries are bindings below them. */
-static long do_mount(const char* source, const char* target, long flags) {
+/* A new filesystem of @type at @guest (@g bytes): /proc and /sys are the
+ * ones the guest has, a tmpfs is a new directory in the guest's /tmp, which
+ * goes with it (bwrap builds its new root in one and wants it empty). The
+ * others pretend. ponytail: the directory stays until /tmp is cleared;
+ * remove it at the last umount if sandboxes pile up. */
+static struct bind covered; /* the binding a tmpfs was mounted over, the last one: bwrap's /tmp */
+
+static long new_filesystem(const char* type, const char* guest, long g) {
+    static unsigned made;
+    char host[PATH_MAX], resolved[PATH_MAX];
+    if (type == 0) return 0;
+    if (same(type, "proc") || same(type, "sysfs")) {
+        long r = to_host(type[0] == 'p' ? "/proc" : "/sys", 1, host, resolved);
+        return r < 0 ? r : add_binding(guest, g, host, length_of(host), 0);
+    }
+    if (!same(type, "tmpfs")) return 0;
+    /* The first one's /tmp serves the next: bwrap's new root has none yet. */
+    static char first[PATH_MAX];
+    long r = to_host("/tmp", 1, host, resolved);
+    struct kstat st;
+    if (r < 0 || sys(NR_newfstatat, AT_FDCWD, host, &st, 0) < 0) {
+        if (first[0] == 0) return r < 0 ? r : -ENOENT;
+        copy(host, PATH_MAX, first);
+    } else if (first[0] == 0) {
+        copy(first, PATH_MAX, host);
+    }
+    long n = length_of(host);
+    if (n + 64 >= PATH_MAX) return -ENAMETOOLONG;
+    char* at = (char*) memcpy(host + n, "/.burrow-tmpfs-", 15) + 15;
+    at = format_unsigned(at, (unsigned long) sys(NR_getpid, 0, 0, 0, 0));
+    *at++ = '-';
+    at = format_unsigned(at, __atomic_add_fetch(&made, 1, __ATOMIC_RELAXED));
+    r = sys(NR_mkdirat, AT_FDCWD, host, 0777, 0);
+    if (r < 0) return r;
+    /* What was mounted there is covered, not gone: pivot_root() into the tmpfs
+     * shows it again below the old root. The tmpfs comes last, after the
+     * bindings below it that it covers too (see do_pivot_root()). */
+    for (int i = 0; i < cfg.bind_count; i++) {
+        if (!same(cfg.binds[i].guest, guest)) continue;
+        covered = cfg.binds[i];
+        memmove(&cfg.binds[i], &cfg.binds[i + 1], (cfg.bind_count - i - 1) * sizeof(*cfg.binds));
+        cfg.bind_count--;
+        break;
+    }
+    return add_binding(guest, g, host, at - host, 1);
+}
+
+static long do_mount(const char* source, const char* target, const char* type, long flags) {
     char host[PATH_MAX], guest[PATH_MAX], from[PATH_MAX], below[PATH_MAX];
     if (!may_mount()) return -EPERM;
-    if (!(flags & 4096 /* MS_BIND */) || (flags & 32 /* MS_REMOUNT */)) return 0;
+    if (flags & 32 /* MS_REMOUNT */) return 0;
+    if (!(flags & 4096 /* MS_BIND */)) {
+        if (flags & (1 << 17 | 1 << 18 | 1 << 19 | 1 << 20 /* propagation */ | 8192 /* MS_MOVE */)) return 0;
+        long g = mount_point(target, guest);
+        return g < 0 ? g : new_filesystem(type, guest, g);
+    }
     if (source == 0) return -EFAULT;
     long r = host_path(AT_FDCWD, source, 1, host);
+    if (r >= 0) r = behind_fd(host);
     if (r < 0) return r;
+    /* bwrap binds "/oldroot/": a binding's host path has no slash at its end (guest_part()). */
+    for (long h = length_of(host); h > 1 && host[h - 1] == '/';) host[--h] = 0;
     long g = mount_point(target, guest);
     if (g < 0) return g;
     long f = (flags & 16384 /* MS_REC */) ? mount_point(source, from) : -1;
@@ -1175,13 +1474,18 @@ static long do_umount(const char* target) {
     char guest[PATH_MAX];
     if (!may_mount()) return -EPERM;
     long g = mount_point(target, guest);
+    /* The root pivot_root() left behind: bwrap goes back to it by its fd and unmounts ".", which is no path here anymore. */
+    if (g == -ENOENT) return 0;
     if (g < 0) return g;
+    /* With what is mounted below it, as the lazy umount bwrap asks for. */
+    int kept = 0;
     for (int i = 0; i < cfg.bind_count; i++) {
-        if (!same(cfg.binds[i].guest, guest)) continue;
-        memmove(&cfg.binds[i], &cfg.binds[i + 1], (cfg.bind_count - i - 1) * sizeof(*cfg.binds));
-        cfg.bind_count--;
-        break;
+        const struct bind* b = &cfg.binds[i];
+        if (b->guest_length >= g && memcmp(b->guest, guest, g) == 0 && (b->guest[g] == 0 || b->guest[g] == '/')) continue;
+        if (kept != i) memmove(&cfg.binds[kept], b, sizeof(*b));
+        kept++;
     }
+    cfg.bind_count = kept;
     return 0;
 }
 
@@ -1230,9 +1534,73 @@ static long do_chroot(const char* path) {
     cfg.bind_count = kept;
     memcpy(cfg.root, root, n + 1);
     cfg.root_length = n;
+    /* The kept paths (-k) are in the new root too, unless it mounted something there itself. */
+    for (int i = 0; i < cfg.keep_count; i++) {
+        const struct bind* k = &cfg.keeps[i];
+        int there = 0;
+        for (int b = 0; b < cfg.bind_count; b++) there |= same(cfg.binds[b].guest, k->guest);
+        if (!there) add_binding(k->guest, k->guest_length, k->host, k->host_length, k->walked);
+    }
     set_root_alias();
     record_root();
     return 0;
+}
+
+/* pivot_root(): @new_root becomes the root as with chroot(); the old root and
+ * what was mounted on it stay visible at @put_old, when that is a directory of
+ * the new one (bwrap binds its sandbox from /oldroot into /newroot, then
+ * pivots into /newroot with the old root stacked out of sight). */
+static long do_pivot_root(const char* new_root, const char* put_old) {
+    char to[PATH_MAX], old[PATH_MAX], below[PATH_MAX], root[sizeof(cfg.root)];
+    if (!may_mount()) return -EPERM;
+    long n = mount_point(new_root, to);
+    if (n < 0) return n;
+    long o = mount_point(put_old, old);
+    if (o < 0) return o;
+    if (n == 1) return -16 /* EBUSY */;
+    if (o < n || memcmp(old, to, n) != 0 || (old[n] != 0 && old[n] != '/')) return -EINVAL;
+    if (o > n) {
+        /* The mount at @new_root leaves its place and becomes the root: what
+         * it covered there is the old root's again, the bindings below made
+         * before it (the X sockets in /tmp, under bwrap's tmpfs) and the one
+         * it was mounted over. */
+        int count = cfg.bind_count, own = -1, moved = 0;
+        static char gone[MAX_BINDS];
+        for (int i = 0; i < count; i++)
+            if (cfg.binds[i].guest_length == n && same(cfg.binds[i].guest, to)) own = i;
+        for (int i = 0; i < count; i++) {
+            struct bind* b = &cfg.binds[i];
+            int inside = b->guest_length >= n && memcmp(b->guest, to, n) == 0 && (b->guest[n] == 0 || b->guest[n] == '/');
+            gone[i] = 0;
+            if (inside && (b->guest_length == n || i > own)) continue;
+            if (o + b->guest_length >= (long) sizeof(below)) return -ENAMETOOLONG;
+            memcpy(below, old, o);
+            memcpy(below + o, b->guest, b->guest_length + 1);
+            long r = add_binding(below, o + b->guest_length, b->host, b->host_length, b->walked);
+            if (r < 0) return r;
+            gone[i] = (char) inside; /* its place is below the old root now */
+            moved += inside;
+        }
+        if (moved) {
+            int kept = 0;
+            for (int i = 0; i < cfg.bind_count; i++) {
+                if (i < count && gone[i]) continue;
+                if (kept != i) memmove(&cfg.binds[kept], &cfg.binds[i], sizeof(*cfg.binds));
+                kept++;
+            }
+            cfg.bind_count = kept;
+        }
+        if (own >= 0 && covered.guest_length == n && same(covered.guest, to)) {
+            memcpy(below, old, o);
+            memcpy(below + o, to, n + 1);
+            long r = add_binding(below, o + n, covered.host, covered.host_length, covered.walked);
+            if (r < 0) return r;
+        }
+        memcpy(root, cfg.root, cfg.root_length + 1);
+        long r = add_binding(old, o, root, cfg.root_length, 1);
+        if (r < 0) return r;
+    }
+    return do_chroot(to);
 }
 
 /* -- Dispatch ------------------------------------------------------------------------------- */
@@ -1304,20 +1672,48 @@ static long beneath(long dirfd, const char* path, int follow, int no_symlinks) {
     }
 }
 
+long rename_as_root(const char* from, const char* to, long flags) {
+    long r = sys6(NR_renameat2, AT_FDCWD, (long) from, AT_FDCWD, (long) to, flags, 0);
+    if (r != -EACCES) return r;
+    /* Root renames out of and into read-only directories (dpkg's .dpkg-new into place). */
+    char from_dir[PATH_MAX], to_dir[PATH_MAX];
+    uint32_t from_mode, to_mode;
+    int from_unlocked = unlock_dir(from, from_dir, &from_mode);
+    int to_unlocked = unlock_dir(to, to_dir, &to_mode);
+    if (from_unlocked || to_unlocked) r = sys6(NR_renameat2, AT_FDCWD, (long) from, AT_FDCWD, (long) to, flags, 0);
+    if (to_unlocked) relock_dir(to_dir, to_mode);
+    if (from_unlocked) relock_dir(from_dir, from_mode);
+    return r;
+}
+
 static long emulate(long nr, const uint64_t* x) {
     long dirfd = (long) (int) x[0];
     const char* path = (const char*) x[1];
     switch (nr) {
+    case NR_set_robust_list: case NR_get_robust_list:
+        if (cfg.robust) return robust_registration(nr, x);
+        return sys6(nr, x[0], x[1], x[2], 0, 0, 0);
+    case NR_mmap: case NR_munmap: case 216: case 233: return managed_vm_call(nr,x);
     case NR_openat: {
         long flags = (long) x[2];
         /* An O_TMPFILE file gets its name from linkat(), which Android
          * refuses: say it is unsupported, so programs (Qt's QTemporaryFile,
          * glibc's tmpfile()) fall back to a named file. */
         if (flags & 020000000 /* __O_TMPFILE */) return -95 /* EOPNOTSUPP */;
-        long r = open_direct(dirfd, path, flags, (long) x[3]);
+        char guest[PATH_MAX], host[PATH_MAX];
+        if (!path) return -EFAULT;
+        if (!*path) return -ENOENT;
+        long r = guest_absolute(dirfd, path, guest);
+        if (r < 0) return r;
+        r = open_direct(guest, flags, (long) x[3]);
         if (r != -ELOOP && r != -EINVAL && r != -EACCES) return l2s_path_fd(r, flags);
         int follow = !(flags & O_NOFOLLOW) && (flags & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL);
-        ON_HOST(follow, l2s_path_fd(open_as_root(NR_openat, host, flags, flags, (long) x[3]), flags));
+        char resolved[PATH_MAX];
+        r = to_host(guest, follow, host, resolved);
+        if (r >= 0) r = l2s_path_fd(open_as_root(NR_openat, host, flags, flags, (long) x[3]), flags);
+        if (r >= 0 && (flags & O_PATH)) note_opened(r, resolved);
+        if (r == -EACCES && same(guest, "/proc/net/tcp")) return steam_tcp_open(guest, flags);
+        return r;
     }
     case NR_openat2: {
         const struct open_how* how = (const struct open_how*) x[2];
@@ -1336,9 +1732,12 @@ static long emulate(long nr, const uint64_t* x) {
             uint64_t y[4] = {x[0], x[1], how->flags, how->mode};
             return emulate(NR_openat, y);
         }
-        int follow = !(how->flags & O_NOFOLLOW) && (how->flags & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL);
-        ON_HOST(follow, l2s_path_fd(open_as_root(NR_openat2, host, (long) how->flags, (long) how, (long) x[3]),
-                                    (long) how->flags));
+        /* No resolve: openat(), which Android lets apps call (openat2 it
+         * traps, and GNU tar 1.35 opens the directories of the files it
+         * archives this way, taking ENOSYS for a failure). */
+        if (how == 0) return -EFAULT;
+        uint64_t y[4] = {x[0], x[1], how->flags, how->mode};
+        return emulate(NR_openat, y);
     }
     case NR_getdents64: {
         long r;
@@ -1365,10 +1764,17 @@ static long emulate(long nr, const uint64_t* x) {
         ON_HOST(1, sys(NR_chdir, host, 0, 0, 0));
     }
     case NR_chroot: return do_chroot((const char*) x[0]);
-    case NR_mount: return do_mount((const char*) x[0], (const char*) x[1], (long) x[3]);
+    case NR_mount: return do_mount((const char*) x[0], (const char*) x[1], (const char*) x[2], (long) x[3]);
+    case 41 /* pivot_root */: return do_pivot_root((const char*) x[0], (const char*) x[1]);
     case NR_umount2: return do_umount((const char*) x[0]);
     case NR_unshare: return do_unshare((long) x[0]);
-    case NR_mprotect: return do_mprotect(x);
+    case NR_clone: return do_clone(x);
+    case NR_mprotect:
+        if (x[2]==EXEC_STACK) return managed_forget_all() ? do_mprotect(x) : -EAGAIN;
+        {
+            long r=managed_vm_call(nr,x);
+            return r==-EACCES && (x[2]&PROT_EXEC) ? managed_exec_private(x) : r;
+        }
     case NR_mkdirat: ON_HOST(0, IN_LOCKED_DIR(host, sys(NR_mkdirat, AT_FDCWD, host, x[2], 0)));
     case NR_mknodat: ON_HOST(0, IN_LOCKED_DIR(host, sys(NR_mknodat, AT_FDCWD, host, x[2], x[3])));
     case NR_unlinkat: {
@@ -1426,25 +1832,23 @@ static long emulate(long nr, const uint64_t* x) {
         char to[PATH_MAX];
         r = host_path((long) (int) x[2], (const char*) x[3], 0, to);
         if (r < 0) return r;
-        /* A faked hard link replaced: one link less. */
-        if ((r = l2s_unlinked(to)) < 0) return r;
         long flags = nr == NR_renameat ? 0 : (long) x[4];
-        r = sys6(NR_renameat2, AT_FDCWD, (long) from, AT_FDCWD, (long) to, flags, 0);
-        if (r != -EACCES) return r;
-        /* Root renames out of and into read-only directories (dpkg's .dpkg-new into place). */
-        char from_dir[PATH_MAX], to_dir[PATH_MAX];
-        uint32_t from_mode, to_mode;
-        int from_unlocked = unlock_dir(from, from_dir, &from_mode);
-        int to_unlocked = unlock_dir(to, to_dir, &to_mode);
-        if (from_unlocked || to_unlocked) r = sys6(NR_renameat2, AT_FDCWD, (long) from, AT_FDCWD, (long) to, flags, 0);
-        if (to_unlocked) relock_dir(to_dir, to_mode);
-        if (from_unlocked) relock_dir(from_dir, from_mode);
+        return l2s_rename(from, to, flags);
+    }
+    case NR_fchmodat:
+    case NR_fchmodat2: {
+        if (nr == NR_fchmodat2 && empty(path) && (x[3] & AT_EMPTY_PATH)) return sys(NR_fchmodat2, x[0], path, x[2], x[3]);
+        char host[PATH_MAX];
+        long r = host_path(dirfd, path, nr == NR_fchmodat || !(x[3] & AT_SYMLINK_NOFOLLOW), host);
+        if (r < 0) return r;
+        r = nr == NR_fchmodat ? sys(NR_fchmodat, AT_FDCWD, host, x[2], 0)
+                              : sys(NR_fchmodat2, AT_FDCWD, host, x[2], x[3] & ~AT_EMPTY_PATH);
+        /* Android refuses an app any mode change on its own pseudo-terminals. Root's chmod there (sshd's
+         * pty_setowner, 0620 for the tty group) succeeds, as chown does everywhere: sshd takes the
+         * failure as fatal and closes every interactive login. */
+        if ((r == -EACCES || r == -EPERM) && id(EUID) == 0 && starts_with(host, "/dev/pts/")) return 0;
         return r;
     }
-    case NR_fchmodat: ON_HOST(1, sys(NR_fchmodat, AT_FDCWD, host, x[2], 0));
-    case NR_fchmodat2:
-        if (empty(path) && (x[3] & AT_EMPTY_PATH)) return sys(NR_fchmodat2, x[0], path, x[2], x[3]);
-        ON_HOST(!(x[3] & AT_SYMLINK_NOFOLLOW), sys(NR_fchmodat2, AT_FDCWD, host, x[2], x[3] & ~AT_EMPTY_PATH));
     case NR_fchownat: return do_chown(dirfd, path, (long) x[4]);
     case NR_fchown: {
         struct kstat st;
@@ -1474,6 +1878,8 @@ static long emulate(long nr, const uint64_t* x) {
         dirfd = AT_FDCWD;
         ON_HOST(!(x[2] & IN_DONT_FOLLOW), sys(NR_inotify_add_watch, x[0], host, x[2], 0));
     case NR_bind:
+        if (to_netlink((const char*) x[1], (long) x[2])) return netlink_bind(x);
+        /* fall through */
     case NR_connect: return do_socket_path(nr, (long) x[0], (const char*) x[1], (long) x[2]);
     case NR_sendmsg: return do_sendmsg((long) x[0], (const struct kmsghdr*) x[1], (long) x[2]);
     case NR_sendto: return do_sendto(x);
@@ -1481,11 +1887,15 @@ static long emulate(long nr, const uint64_t* x) {
     case NR_getsockname:
     case NR_getpeername: return do_sockname(nr, (long) x[0], (char*) x[1], (uint32_t*) x[2]);
     case NR_getsockopt: return do_peercred(x);
-    case NR_ioctl: return (uint32_t) x[1] == DRM_IOCTL_VERSION ? do_drm_version(x) : do_termios2(x);
+    case NR_ioctl:
+        if ((uint32_t) x[1] == DRM_IOCTL_VERSION) return do_drm_version(x);
+        return (uint32_t) x[1] >= SIOCGIFNAME && (uint32_t) x[1] <= SIOCGIFCOUNT ? do_interface(x) : do_termios2(x);
     case NR_shmget:
     case NR_shmctl:
     case NR_shmat:
     case NR_shmdt:
+        if (((nr==NR_shmat && x[1]) || nr==NR_shmdt) && !managed_forget_all()) return -EAGAIN;
+        return emulate_sysv(nr,x);
     case NR_semget:
     case NR_semctl:
     case NR_semtimedop:
@@ -1672,24 +2082,65 @@ static int claim_stack(void) {
     return -1;
 }
 
+#define FAULTS (1ull << (4 - 1) /* SIGILL */ | 1ull << (5 - 1) /* SIGTRAP */ | 1ull << (7 - 1) /* SIGBUS */ | \
+                1ull << (8 - 1) /* SIGFPE */ | 1ull << (11 - 1) /* SIGSEGV */)
+
+/* The calls that leave the mask to a new program or to a handler of the guest's. */
+static int hands_over(const struct ksiginfo* info) {
+    if (info->code != SYS_SECCOMP || info->errno_ != TRAP_DATA) return 1; /* foreign(): accept(), a guest handler */
+    return info->syscall == NR_execve || info->syscall == NR_execveat;
+}
+
+/* The guest's signals stay blocked (sa_mask) through an emulated call, but the
+ * faults it lets in: the kernel delivers what came meanwhile when our handler
+ * returns, at the trapped syscall like a real one's. A handler run inside
+ * ours sees our gadget and stack as the interrupted context, and Wine takes
+ * a context that is neither its kernel stack nor ARM64EC code for emulated
+ * x86-64 code: its SIGUSR1 (APCs, suspension) sent 64-bit Windows programs
+ * into our gadget. Only a call that waits lets them in, for as long as it
+ * waits (waiting()). */
+static void open_signals(const struct ksiginfo* info, const struct kucontext* uc) {
+    uint64_t mask = uc->sigmask;
+    if (!hands_over(info)) mask |= ~(FAULTS | SIGSYS_BIT);
+    sys(NR_rt_sigprocmask, SIG_SETMASK, &mask, 0, 8);
+}
+
+static struct kucontext* trapped_from[STACKS]; /* the frame of the trap handled on each stack of ours */
+
+/* A syscall that may wait, with the guest's signals let in meanwhile so that
+ * they interrupt it. shortcut: their handlers still see our context then;
+ * the call would have to be made from the guest's own stack. */
+long waiting(long nr, long a, long b, long c, long d, long e, long f) {
+    char* here = (char*) __builtin_frame_address(0);
+    if (stacks == 0 || here < stacks || here >= stacks + (long) STACKS * STACK_SIZE) return sys6(nr, a, b, c, d, e, f);
+    const struct kucontext* uc = trapped_from[(here - stacks) / STACK_SIZE];
+    if (uc == 0) return sys6(nr, a, b, c, d, e, f);
+    uint64_t open = uc->sigmask & ~SIGSYS_BIT, closed = open | ~(FAULTS | SIGSYS_BIT);
+    sys(NR_rt_sigprocmask, SIG_SETMASK, &open, 0, 8);
+    long r = sys6(nr, a, b, c, d, e, f);
+    sys(NR_rt_sigprocmask, SIG_SETMASK, &closed, 0, 8);
+    return r;
+}
+
 /* On a stack of ours, which becomes the sigaltstack. Changed from here: the
  * kernel refuses to change it from the sigaltstack in use, where SA_ONSTACK
  * may have put the handler. Signals are blocked until then (sa_mask): one
- * would go at the top of the guest's sigaltstack, over our frame. Then the
- * guest's mask is back, so that they interrupt a blocking emulated call. */
+ * would go at the top of the guest's sigaltstack, over our frame. */
 static void on_our_stack(int sig, struct ksiginfo* info, struct kucontext* uc) {
     int slot = (int) (((char*) __builtin_frame_address(0) - stacks) / STACK_SIZE);
     struct kstack ours = {stacks + (long) slot * STACK_SIZE, 0, STACK_SIZE};
     stack_switched[slot] = sys(NR_sigaltstack, &ours, &saved_stack[slot], 0, 0) == 0;
-    sys(NR_rt_sigprocmask, SIG_SETMASK, &uc->sigmask, 0, 8);
+    open_signals(info, uc);
+    trapped_from[slot] = hands_over(info) ? 0 : uc;
     on_sigsys(sig, info, uc);
+    trapped_from[slot] = 0;
 }
 
 static void on_sigsys_entry(int sig, struct ksiginfo* info, struct kucontext* uc) {
     uint64_t start = stats ? ticks() : 0;
     int slot = claim_stack();
     if (slot < 0) {
-        sys(NR_rt_sigprocmask, SIG_SETMASK, &uc->sigmask, 0, 8);
+        sys(NR_rt_sigprocmask, SIG_SETMASK, &uc->sigmask, 0, 8); /* no frame for waiting(): open throughout */
         on_sigsys(sig, info, uc);
     } else {
         burrow_call_on_stack(sig, info, uc, (void*) on_our_stack, stacks + (long) (slot + 1) * STACK_SIZE);

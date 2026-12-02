@@ -65,7 +65,10 @@ costs compare directly, the others give the order of magnitude.
 - Mounts, as bwrap's sandboxes use them: `unshare()` of a user or mount
   namespace lets a process mount and `chroot`; a bind mount becomes a binding of
   the process and its children (walked like the rootfs when its source is in
-  it, so its symlinks are guest paths); other mounts and namespaces pretend.
+  it, so its symlinks are guest paths); `clone()` into new namespaces is a
+  fork, `pivot_root()` a `chroot()` that keeps the old root at `put_old`, a
+  tmpfs an empty directory, `/proc/self/mountinfo` lists the bindings; other
+  mounts and namespaces pretend.
   The new mount API (`open_tree`...) is `ENOSYS`, and programs fall back.
 - An executable stack, which `ld.so` asks for libraries that want one: Android
   refuses it, the request succeeds and the stack stays as it is.
@@ -105,11 +108,13 @@ native library directory, so DroidNux ships it as `libburrow.so`.
 ## Use
 
 ```sh
-burrow -r ROOTFS [-b HOST[:GUEST]]... [-w GUEST_DIR] [-d DNS_PORT] [-s STATS_FILE] [-x X86_INTERPRETER] [--] PROGRAM [ARG]...
+burrow -r ROOTFS [-b HOST[:GUEST]]... [-k GUEST]... [-w GUEST_DIR] [-d DNS_PORT] [-s STATS_FILE] [-x X86_INTERPRETER] [--] PROGRAM [ARG]...
 ```
 
 - `-r ROOTFS`: the rootfs directory.
 - `-b HOST[:GUEST]`: a binding (`-b /dev -b /proc -b /sys` for most programs).
+- `-k GUEST`: what is at this guest path stays there in every root a process `chroot()`s or pivots into
+  (bwrap's sandboxes): a driver outside the sandbox's tree and the host directories it loads from.
 - `-w GUEST_DIR`: the working directory (`/` by default).
 - `-d DNS_PORT`: send DNS queries to 127.0.0.53 to `127.0.0.1:DNS_PORT`.
 - `-s STATS_FILE`: count the traps and the handler's time per syscall, for all

@@ -21,6 +21,11 @@ if [ -f go/burrowtest ] && [ "$*" = "$(echo *.py *.pl)" ]; then
     chmod 755 go/burrowtest
     timeout 120 go/burrowtest || failed="$failed go"
 fi
+# Guest signal handlers see the guest's context, not Burrow's (needs a C compiler).
+if command -v cc >/dev/null && [ "$*" = "$(echo *.py *.pl)" ]; then
+    echo "== sigctx"
+    cc -O1 -o /tmp/burrow-sigctx sigctx.c -lpthread && timeout 120 /tmp/burrow-sigctx || failed="$failed sigctx"
+fi
 if [ -n "$failed" ]; then
     echo "FAILED:$failed"
     exit 1
