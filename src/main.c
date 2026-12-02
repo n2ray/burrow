@@ -237,6 +237,8 @@ static void launch(long argc, char** argv, char** envp) {
     const char* workdir = "/";
     int robust_requested = 0;
     long i = 1;
+    const char* keep[MAX_KEEPS];
+    int keep_count = 0;
     for (; i < argc; i++) {
         const char* a = argv[i];
         if (same(a, "--")) {
@@ -250,6 +252,10 @@ static void launch(long argc, char** argv, char** envp) {
         else if (same(a, "-b")) add_bind(argv[++i]);
         else if (same(a, "-B")) { add_bind(argv[++i]); cfg.binds[cfg.bind_count - 1].walked = 1; } /* local: symlinks in it are guest paths */
         else if (same(a, "-w")) workdir = argv[++i];
+        else if (same(a, "-k")) {
+            if (keep_count == MAX_KEEPS) die("too many kept paths", 0);
+            keep[keep_count++] = argv[++i];
+        }
         else if (same(a, "-d")) {
             const char* p = argv[++i];
             unsigned long port = parse_unsigned(&p);
@@ -267,7 +273,7 @@ static void launch(long argc, char** argv, char** envp) {
         else die("unknown option ", a);
     }
     if (root == 0 || i >= argc)
-        die("usage: burrow -r ROOTFS [-b HOST[:GUEST]]... [-w DIR] [-d DNS_PORT] [-s STATS_FILE] [-x X86_INTERPRETER] PROGRAM [ARG]...", 0);
+        die("usage: burrow -r ROOTFS [-b HOST[:GUEST]]... [-k GUEST]... [-w DIR] [-d DNS_PORT] [-s STATS_FILE] [-x X86_INTERPRETER] PROGRAM [ARG]...", 0);
     cfg.exec_fd = -1;
 
     long fd = sys(NR_openat, AT_FDCWD, root, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
@@ -287,6 +293,24 @@ static void launch(long argc, char** argv, char** envp) {
     /* Before any path: Android may trap a syscall of ours (openat2), and the
      * handler turns that into ENOSYS instead of a death by SIGSYS. */
     install_handler();
+    /* -k: what the guest finds at these paths now (a binding, or a directory
+     * of the rootfs) is bound there again in every root it chroot()s or
+     * pivots into. A GPU driver that lives outside the sandbox's tree, with
+     * the Android trees it loads from, then also works in bwrap's sandboxes:
+     * the Steam Runtime shares neither /usr/local nor what it cannot stat. */
+    for (int k = 0; k < keep_count; k++) {
+        struct bind* b = &cfg.keeps[cfg.keep_count];
+        char resolved[PATH_MAX], kept[PATH_MAX];
+        if (keep[k][0] != '/') die("bad kept path ", keep[k]);
+        if (to_host(keep[k], 1, kept, resolved) < 0) continue; /* not in this system: a phone without /odm */
+        long g = copy(b->guest, sizeof(b->guest), resolved), h = copy(b->host, sizeof(b->host), kept);
+        if (g <= 1 || h < 0) die("kept path too long: ", keep[k]);
+        b->guest_length = g;
+        b->host_length = h;
+        b->walked = guest_walked(resolved);
+        cfg.keep_count++;
+    }
+
     char host[PATH_MAX];
     long r = host_path(AT_FDCWD, workdir, 1, host);
     if (r < 0 || sys(NR_chdir, host, 0, 0, 0) < 0) die("cannot enter ", workdir);

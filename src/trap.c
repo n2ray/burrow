@@ -1467,6 +1467,13 @@ static long do_chroot(const char* path) {
     cfg.bind_count = kept;
     memcpy(cfg.root, root, n + 1);
     cfg.root_length = n;
+    /* The kept paths (-k) are in the new root too, unless it mounted something there itself. */
+    for (int i = 0; i < cfg.keep_count; i++) {
+        const struct bind* k = &cfg.keeps[i];
+        int there = 0;
+        for (int b = 0; b < cfg.bind_count; b++) there |= same(cfg.binds[b].guest, k->guest);
+        if (!there) add_binding(k->guest, k->guest_length, k->host, k->host_length, k->walked);
+    }
     set_root_alias();
     record_root();
     return 0;

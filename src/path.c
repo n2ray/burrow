@@ -25,6 +25,13 @@ static const struct bind* binding_of(const char* p, long n) {
     return best;
 }
 
+/* Whether symlinks at the resolved guest path @p are guest paths: the rootfs
+ * or a walked binding, not a binding left to the kernel. */
+int guest_walked(const char* p) {
+    const struct bind* b = binding_of(p, length_of(p));
+    return b == 0 || b->walked;
+}
+
 /* Whether a binding lies strictly below the guest directory @p (@n bytes). */
 static int binds_below(const char* p, long n) {
     for (int i = 0; i < cfg.bind_count; i++) {
@@ -486,6 +493,7 @@ static long walk(const char* path, int follow, char* host, char* out) {
         if (r < 0) return r;
         r = sys(NR_newfstatat, AT_FDCWD, host, &st, AT_SYMLINK_NOFOLLOW);
         if (r == -ENOENT && last) break; /* to be created */
+        if (r == -ENOENT && binds_below(out, n)) continue; /* on the way to a kept path (-k) this root has no directory for */
         if (r < 0) return r;
         if ((st.mode & S_IFMT) == S_IFLNK) {
             if (++links > 40) return -ELOOP;

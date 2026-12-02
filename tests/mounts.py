@@ -188,6 +188,10 @@ if shutil.which("bwrap"):
                                       'test "$(cat /file)" = bound']).returncode == 0
 
     ok(in_child(below_tmp), "bwrap: a file from a binding below /tmp")
+    kept = os.environ.get("BURROW_TEST_KEPT")  # a directory given to burrow with -k (Makefile)
+    if kept:
+        r = subprocess.run(base + ["/bin/sh", "-c", "ls " + kept], capture_output=True, text=True)
+        ok(r.returncode == 0 and "run.sh" in r.stdout.split(), "bwrap: a kept path (-k) is in the sandbox unasked")
     r = subprocess.run(["bwrap", "--bind", "/", "/", "/bin/true"], capture_output=True, text=True)
     ok(r.returncode == 0, "bwrap: the whole root bound" + (": " + r.stderr.strip() if r.returncode else ""))
 

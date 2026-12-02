@@ -34,6 +34,7 @@
 
 #define PATH_MAX 4096
 #define MAX_BINDS 384 /* bwrap's sandboxes: Flatpak binds a few dozen, the Steam Runtime a few hundred */
+#define MAX_KEEPS 16 /* guest paths that stay where they are in every new root (-k) */
 #define MAX_GROUPS 32
 /* SECCOMP_RET_DATA of Burrow's filter, seen as si_errno: tells our traps
  * from those of the guest's own filters and of Android's. */
@@ -193,6 +194,8 @@ struct config {
     char self[512]; /* Burrow's binary */
     struct bind binds[MAX_BINDS];
     int bind_count;
+    struct bind keeps[MAX_KEEPS]; /* -k: bound again at the same path after chroot() and pivot_root() */
+    int keep_count;
     uint32_t real_uid, real_gid;
     uint32_t ids[ID_COUNT]; /* the guest's, emulated; atomic */
     uint32_t groups[MAX_GROUPS]; /* its supplementary groups, emulated */
@@ -256,6 +259,7 @@ long host_to_guest(const char* host, char* out, long size);
 void note_path(const char* host, const char* guest);
 long waiting(long nr, long a, long b, long c, long d, long e, long f);
 int open_waits(const char* host, long flags);
+int guest_walked(const char* resolved_guest);
 /* Records this process's root after chroot(), for /proc/<pid>/root in other processes. */
 void record_root(void);
 /* Whether the guest sees the host path @host (in the root or a binding). */
