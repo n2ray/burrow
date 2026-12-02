@@ -174,6 +174,12 @@ if shutil.which("bwrap"):
                        capture_output=True, text=True)
     ok(r.returncode == 0 and r.stdout.split() == ["x"],
        "bwrap: /proc, /dev and an empty tmpfs" + (": " + r.stderr.strip() if r.returncode else ""))
+    # GTK's image loaders (Glycin) run in bwrap --unshare-all: with a network of its own bwrap looks up "lo" and
+    # brings it up over a route netlink socket, and Android lets an app do neither.
+    r = subprocess.run(["bwrap", "--unshare-all", "--ro-bind", "/", "/", "/bin/sh", "-c", "echo in"],
+                       capture_output=True, text=True)
+    ok(r.returncode == 0 and r.stdout.strip() == "in",
+       "bwrap: --unshare-all, with a loopback to bring up" + (": " + r.stderr.strip() if r.returncode else ""))
     # What is mounted below /tmp (the app binds the X sockets there) is under bwrap's own tmpfs on /tmp, and
     # the old root's again after pivot_root(): the Steam Runtime binds /tmp/.X11-unix/X0 from it.
     def below_tmp():

@@ -45,6 +45,7 @@ struct sock_filter {
 
 #define LD_ABS 0x20 /* BPF_LD | BPF_W | BPF_ABS */
 #define JEQ 0x15    /* BPF_JMP | BPF_JEQ | BPF_K */
+#define JGE 0x35    /* BPF_JMP | BPF_JGE | BPF_K */
 #define JSET 0x45   /* BPF_JMP | BPF_JSET | BPF_K */
 /* CLONE_NEWTIME, NEWNS, NEWCGROUP, NEWUTS, NEWIPC, NEWUSER, NEWPID, NEWNET */
 #define CLONE_NAMESPACES 0x7e020080u
@@ -54,6 +55,8 @@ struct sock_filter {
 #define RET_ERRNO 0x00050000u
 #define AUDIT_ARCH_AARCH64 0xc00000b7u
 #define DRM_IOCTL_VERSION 0xc0406400u
+#define SIOCGIFNAME 0x8910u
+#define SIOCGIFCOUNT 0x8938u
 #define EXEC_STACK 0x01000007u /* PROT_READ | PROT_WRITE | PROT_EXEC | PROT_GROWSDOWN */
 #define N_TRAPPED (sizeof(trapped) / sizeof(*trapped))
 #define TCGETS 0x5401u
@@ -67,7 +70,7 @@ struct sock_filter {
 
 long install_filter(void) {
     uint64_t gadget = (uint64_t) burrow_gadget;
-    struct sock_filter f[10 + N_TRAPPED + 80];
+    struct sock_filter f[10 + N_TRAPPED + 82];
     int i = 0;
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 4}; /* arch */
     f[i++] = (struct sock_filter){JEQ, 1, 0, AUDIT_ARCH_AARCH64};
@@ -115,14 +118,17 @@ long install_filter(void) {
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ERRNO | 0};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
     /* ioctl(DRM_IOCTL_VERSION): the render node is KGSL, see do_drm_version().
-     * The termios2 ioctls (glibc 2.42+): Android's SELinux refuses them, see do_termios2(). */
-    f[i++] = (struct sock_filter){JEQ, 0, 8, NR_ioctl};
+     * The termios2 ioctls (glibc 2.42+): Android's SELinux refuses them, see do_termios2().
+     * The interface ioctls (SIOCGIFNAME up to SIOCGIFCOUNT), see do_interface(). */
+    f[i++] = (struct sock_filter){JEQ, 0, 10, NR_ioctl};
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 24}; /* args[1], low half */
-    f[i++] = (struct sock_filter){JEQ, 4, 0, DRM_IOCTL_VERSION};
-    f[i++] = (struct sock_filter){JEQ, 3, 0, TCGETS2};
-    f[i++] = (struct sock_filter){JEQ, 2, 0, TCSETS2};
-    f[i++] = (struct sock_filter){JEQ, 1, 0, TCSETSW2};
-    f[i++] = (struct sock_filter){JEQ, 0, 1, TCSETSF2};
+    f[i++] = (struct sock_filter){JEQ, 6, 0, DRM_IOCTL_VERSION};
+    f[i++] = (struct sock_filter){JEQ, 5, 0, TCGETS2};
+    f[i++] = (struct sock_filter){JEQ, 4, 0, TCSETS2};
+    f[i++] = (struct sock_filter){JEQ, 3, 0, TCSETSW2};
+    f[i++] = (struct sock_filter){JEQ, 2, 0, TCSETSF2};
+    f[i++] = (struct sock_filter){JGE, 0, 2, SIOCGIFNAME};
+    f[i++] = (struct sock_filter){JGE, 1, 0, SIOCGIFCOUNT + 1};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_TRAP | TRAP_DATA};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
     /* The waits that swap in a signal mask, only with one (see wait_masked()). */
@@ -703,6 +709,50 @@ static long do_sendmsg(long fd, const struct kmsghdr* m, long flags) {
 }
 
 /* sendto() to @to, as send_message(). */
+/* A network namespace of its own, pretended like the others (see do_unshare()):
+ * the host's loopback stays, already up. bwrap --unshare-net (Glycin's image
+ * loaders, behind every GTK file manager) brings "lo" up over a route netlink
+ * socket, which Android refuses an app to bind or send on: in such a process
+ * both succeed, and its requests are acknowledged. exec() forgets it. */
+static int own_network;
+#define AF_NETLINK 16
+#define NLMSG_ERROR 2
+#define NLM_F_ACK 4
+/* ponytail: one request at a time, per process: bwrap's is the only caller known. A table by fd if two threads ever do this. */
+static struct {
+    long fd;
+    uint32_t request[4]; /* its nlmsghdr: length, type and flags, sequence, port */
+} netlink_ack = {-1, {0}};
+
+static int to_netlink(const char* address, long length) {
+    return own_network && address != 0 && length >= 2 && *(const uint16_t*) address == AF_NETLINK;
+}
+
+static long netlink_bind(const uint64_t* x) {
+    long r = sys(NR_bind, x[0], x[1], x[2], 0);
+    return r == -EACCES ? 0 : r;
+}
+
+static long netlink_send(const uint64_t* x) {
+    long r = sys6(NR_sendto, (long) x[0], (long) x[1], (long) x[2], (long) x[3], (long) x[4], (long) x[5]);
+    const uint32_t* request = (const uint32_t*) x[1];
+    if (r != -EACCES || request == 0 || x[2] < 16 || !((request[1] >> 16) & NLM_F_ACK)) return r;
+    netlink_ack.fd = (long) x[0];
+    memcpy(netlink_ack.request, request, 16);
+    return (long) x[2];
+}
+
+/* The kernel's answer to a request that was carried out: NLMSG_ERROR with error 0 and the request's header. */
+static long netlink_receive(const uint64_t* x) {
+    uint32_t answer[9] = {36, NLMSG_ERROR, netlink_ack.request[2], netlink_ack.request[3], 0};
+    memcpy(answer + 5, netlink_ack.request, 16);
+    netlink_ack.fd = -1;
+    long n = x[2] < sizeof(answer) ? (long) x[2] : (long) sizeof(answer);
+    if (x[1] == 0) return -EFAULT;
+    memcpy((void*) x[1], answer, (unsigned long) n);
+    return n;
+}
+
 static long send_to(const uint64_t* x, const char* to, long to_length) {
     long fd = (long) x[0], size = (long) x[2], flags = (long) x[3];
     long r = sys6(NR_sendto, fd, (long) x[1], size, flags | MSG_DONTWAIT, (long) to, to_length);
@@ -715,6 +765,7 @@ static long send_to(const uint64_t* x, const char* to, long to_length) {
 static long do_sendto(const uint64_t* x) {
     char un[110];
     long un_length, dir;
+    if (to_netlink((const char*) x[4], (long) x[5])) return netlink_send(x);
     if (dns_address((const char*) x[4], (long) x[5], un)) return send_to(x, un, 16);
     long r = socket_address((const char*) x[4], (long) x[5], 1, un, &un_length, &dir);
     if (r < 0) return r;
@@ -727,6 +778,7 @@ static long do_sendto(const uint64_t* x) {
 /* recvfrom(): answers of the DNS proxy come from the nameserver, else
  * resolvers (glibc's, c-ares) drop them. */
 static long do_recvfrom(const uint64_t* x) {
+    if (netlink_ack.fd >= 0 && netlink_ack.fd == (long) x[0]) return netlink_receive(x);
     /* Without waiting first; MSG_WAITALL would take a part of what it is to wait for. */
     long r;
     if (x[3] & MSG_WAITALL) {
@@ -829,6 +881,19 @@ static long do_termios2(const uint64_t* x) {
     memcpy(t, (const void*) x[2], 44);
     if (cmd == TCSETS2) return sys(NR_ioctl, x[0], TCSETS, t, 0);
     return waiting(NR_ioctl, (long) x[0], cmd == TCSETSW2 ? TCSETSW : TCSETSF, (long) t, 0, 0, 0); /* drains first */
+}
+
+/* The interface ioctls (if_nametoindex(), getifaddrs() helpers): Android's
+ * SELinux allows an app these on an internet socket only, and glibc asks on a
+ * Unix one where it can. Asked again on a socket that may. */
+static long do_interface(const uint64_t* x) {
+    long r = sys(NR_ioctl, x[0], x[1], x[2], 0);
+    if (r != -EACCES) return r;
+    long s = sys(NR_socket, 2 /* AF_INET */, 2 /* SOCK_DGRAM */ | O_CLOEXEC, 0, 0);
+    if (s < 0) return r;
+    long again = sys(NR_ioctl, s, x[1], x[2], 0);
+    sys(NR_close, s, 0, 0, 0);
+    return again;
 }
 
 static long do_drm_version(const uint64_t* x) {
@@ -1232,6 +1297,7 @@ static int own_mountinfo(const char* host) {
 
 static long do_unshare(long flags) {
     if (flags & (0x00020000 /* CLONE_NEWNS */ | 0x10000000 /* CLONE_NEWUSER */)) own_namespace = 1;
+    if (flags & 0x40000000 /* CLONE_NEWNET */) own_network = 1;
     return 0;
 }
 
@@ -1241,10 +1307,11 @@ static long do_unshare(long flags) {
  * fork: a child on a stack of its own would return from our handler there. */
 static long do_clone(const uint64_t* x) {
     if ((x[0] & 0x100 /* CLONE_VM */) || x[1] != 0) return -EPERM;
-    int own = own_namespace;
+    int own = own_namespace, network = own_network;
     if (x[0] & (0x00020000 /* CLONE_NEWNS */ | 0x10000000 /* CLONE_NEWUSER */)) own_namespace = 1;
+    if (x[0] & 0x40000000 /* CLONE_NEWNET */) own_network = 1;
     long r = sys6(NR_clone, (long) (x[0] & ~(uint64_t) CLONE_NAMESPACES), 0, (long) x[2], (long) x[3], (long) x[4], 0);
-    if (r != 0) own_namespace = own; /* the parent, or no child */
+    if (r != 0) own_namespace = own, own_network = network; /* the parent, or no child */
     return r;
 }
 
@@ -1811,6 +1878,8 @@ static long emulate(long nr, const uint64_t* x) {
         dirfd = AT_FDCWD;
         ON_HOST(!(x[2] & IN_DONT_FOLLOW), sys(NR_inotify_add_watch, x[0], host, x[2], 0));
     case NR_bind:
+        if (to_netlink((const char*) x[1], (long) x[2])) return netlink_bind(x);
+        /* fall through */
     case NR_connect: return do_socket_path(nr, (long) x[0], (const char*) x[1], (long) x[2]);
     case NR_sendmsg: return do_sendmsg((long) x[0], (const struct kmsghdr*) x[1], (long) x[2]);
     case NR_sendto: return do_sendto(x);
@@ -1818,7 +1887,9 @@ static long emulate(long nr, const uint64_t* x) {
     case NR_getsockname:
     case NR_getpeername: return do_sockname(nr, (long) x[0], (char*) x[1], (uint32_t*) x[2]);
     case NR_getsockopt: return do_peercred(x);
-    case NR_ioctl: return (uint32_t) x[1] == DRM_IOCTL_VERSION ? do_drm_version(x) : do_termios2(x);
+    case NR_ioctl:
+        if ((uint32_t) x[1] == DRM_IOCTL_VERSION) return do_drm_version(x);
+        return (uint32_t) x[1] >= SIOCGIFNAME && (uint32_t) x[1] <= SIOCGIFCOUNT ? do_interface(x) : do_termios2(x);
     case NR_shmget:
     case NR_shmctl:
     case NR_shmat:

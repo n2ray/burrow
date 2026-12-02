@@ -21,6 +21,11 @@ server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 server.bind(path)
 server.listen(1)
 ok(stat.S_ISSOCK(os.stat(path).st_mode), "bind makes a socket at the guest path")
+try:
+    index = socket.if_nametoindex("lo")  # glibc asks on a Unix socket, where Android's SELinux refuses the ioctl
+except OSError as e:
+    index = -e.errno
+ok(index > 0, "if_nametoindex(lo): %d" % index)
 ok(server.getsockname() == path, "getsockname")
 client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 client.connect(path)
