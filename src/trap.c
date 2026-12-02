@@ -727,9 +727,17 @@ static long do_sendto(const uint64_t* x) {
 /* recvfrom(): answers of the DNS proxy come from the nameserver, else
  * resolvers (glibc's, c-ares) drop them. */
 static long do_recvfrom(const uint64_t* x) {
-    long r = (x[3] & MSG_WAITALL) ? -EAGAIN : sys6(NR_recvfrom, (long) x[0], (long) x[1], (long) x[2], (long) x[3] | MSG_DONTWAIT, (long) x[4], (long) x[5]);
-    if (r == -EAGAIN && socket_waits((long) x[0], (long) x[3]))
-        r = waiting(NR_recvfrom, (long) x[0], (long) x[1], (long) x[2], (long) x[3], (long) x[4], (long) x[5]);
+    /* Without waiting first; MSG_WAITALL would take a part of what it is to wait for. */
+    long r;
+    if (x[3] & MSG_WAITALL) {
+        r = socket_waits((long) x[0], (long) x[3])
+                ? waiting(NR_recvfrom, (long) x[0], (long) x[1], (long) x[2], (long) x[3], (long) x[4], (long) x[5])
+                : sys6(NR_recvfrom, (long) x[0], (long) x[1], (long) x[2], (long) x[3], (long) x[4], (long) x[5]);
+    } else {
+        r = sys6(NR_recvfrom, (long) x[0], (long) x[1], (long) x[2], (long) x[3] | MSG_DONTWAIT, (long) x[4], (long) x[5]);
+        if (r == -EAGAIN && socket_waits((long) x[0], (long) x[3]))
+            r = waiting(NR_recvfrom, (long) x[0], (long) x[1], (long) x[2], (long) x[3], (long) x[4], (long) x[5]);
+    }
     char* from = (char*) x[4];
     if (r < 0 || cfg.dns_port == 0 || from == 0 || x[5] == 0 || *(const uint32_t*) x[5] < 8 ||
         *(const uint16_t*) from != AF_INET)
