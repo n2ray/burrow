@@ -180,6 +180,17 @@ if shutil.which("bwrap"):
                        capture_output=True, text=True)
     ok(r.returncode == 0 and r.stdout.strip() == "in",
        "bwrap: --unshare-all, with a loopback to bring up" + (": " + r.stderr.strip() if r.returncode else ""))
+    # As Glycin starts them for a user who is not root: with --dev, bwrap maps the user a second time after its
+    # pivot_root(), through the descriptor of /proc it kept, in a root that has no /proc.
+    r = subprocess.run(["setpriv", "--reuid", "1000", "--regid", "1000", "--clear-groups",
+                        "bwrap", "--unshare-all", "--die-with-parent", "--chdir", "/", "--ro-bind", "/usr", "/usr",
+                        "--dev", "/dev", "--tmpfs", "/tmp-home", "--symlink", "/usr/lib", "/lib", "--symlink", "/usr/bin",
+                        "/bin", "/bin/sh", "-c", "echo in"], capture_output=True, text=True)
+    if "setpriv" in r.stderr:  # no other user to become here
+        print("skip bwrap: /dev for a user who is not root: " + r.stderr.strip())
+    else:
+        ok(r.returncode == 0 and r.stdout.strip() == "in",
+           "bwrap: /dev for a user who is not root, in a root without /proc" + (": " + r.stderr.strip() if r.returncode else ""))
     # What is mounted below /tmp (the app binds the X sockets there) is under bwrap's own tmpfs on /tmp, and
     # the old root's again after pivot_root(): the Steam Runtime binds /tmp/.X11-unix/X0 from it.
     def below_tmp():
