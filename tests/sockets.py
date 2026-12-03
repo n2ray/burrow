@@ -47,6 +47,20 @@ ok(rel.recv(5) == b"dgram", "sendto a guest path")
 rel.close()
 sender.close()
 
+# send() on a connected socket has no destination: not trapped
+for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+    x, y = socket.socketpair(socket.AF_UNIX, kind)
+    ok(x.send(b"conn") == 4 and y.recv(4) == b"conn", "send on a connected socket, type %d" % kind)
+    x.close(), y.close()
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+srv.bind(d + "/n")
+cli = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+cli.connect(d + "/n")
+ok(cli.send(b"named") == 5 and srv.recv(5) == b"named", "send on a datagram socket connected to a path")
+cli.sendto(b"again", d + "/n")
+ok(srv.recv(5) == b"again", "sendto a named path")
+srv.close(), cli.close()
+
 abstract = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 abstract.bind("\0burrow-test-%d" % os.getpid())
 ok(abstract.getsockname() == b"\0burrow-test-%d" % os.getpid(), "abstract name")

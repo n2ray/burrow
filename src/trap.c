@@ -26,7 +26,7 @@ static const uint16_t trapped[] = {
     NR_setregid, NR_setgid, NR_setreuid, NR_setuid, NR_setresuid, NR_getresuid, NR_setresgid, NR_getresgid,
     NR_setfsuid, NR_setfsgid, NR_getgroups, NR_setgroups, NR_getuid, NR_geteuid, NR_getgid, NR_getegid, NR_bind, NR_connect,
     NR_execve, NR_renameat2, NR_execveat, NR_statx, NR_openat2, NR_faccessat2, NR_fchmodat2, NR_sendmsg,
-    NR_sendto, NR_recvfrom, NR_getsockname, NR_getpeername, NR_shmget, NR_shmctl, NR_shmat, NR_shmdt, NR_chroot,
+    NR_recvfrom, NR_getsockname, NR_getpeername, NR_shmget, NR_shmctl, NR_shmat, NR_shmdt, NR_chroot,
     NR_semget, NR_semctl, NR_semtimedop, NR_semop, NR_msgget, NR_msgctl, NR_msgrcv, NR_msgsnd,
     NR_clone3, /* ENOSYS, as under Android: CLONE_CLEAR_SIGHAND would drop our handler */
     NR_mount, NR_umount2, NR_unshare, 41 /* pivot_root */,
@@ -81,7 +81,7 @@ long install_filter(void) {
      * uncacheable, and every syscall would run the whole filter. Stage 2 is for the others. */
     static const uint16_t conditional[] = {NR_ioctl, NR_ppoll, NR_epoll_pwait, NR_epoll_pwait2, NR_pselect6,
                                            NR_lseek, NR_getsockopt, NR_socket, NR_prctl, NR_clone,
-                                           NR_mprotect, NR_mmap /* last: only with --robust */};
+                                           NR_mprotect, NR_sendto, NR_mmap /* last: only with --robust */};
     enum { N_COND = sizeof(conditional) / sizeof(*conditional), N_MAX = N_TRAPPED + N_ROBUST };
     _Static_assert(N_COND + N_MAX < 255, "jt is 8 bit");
     uint16_t trapping[N_MAX];
@@ -90,7 +90,7 @@ long install_filter(void) {
     if (cfg.robust) memcpy(trapping + n_trap, robust_only, sizeof robust_only), n_trap += N_ROBUST;
     else n_cond--;
     unsigned n_watched = n_cond + n_trap;
-    struct sock_filter f[12 + N_COND + 2 * N_MAX + 87];
+    struct sock_filter f[12 + N_COND + 2 * N_MAX + 94];
     int i = 0;
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 4}; /* arch */
     f[i++] = (struct sock_filter){JEQ, 1, 0, AUDIT_ARCH_AARCH64};
@@ -182,7 +182,15 @@ long install_filter(void) {
     f[i++] = (struct sock_filter){JSET, 0, 1, MMAP_TRAPPED};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_TRAP | TRAP_DATA};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
-    /* mprotect() to executable only, see emulate(). */
+    /* sendto() with a destination only: do_sendto() rewrites nothing without one (send() on a connected socket). */
+    f[i++] = (struct sock_filter){JEQ, 0, 6, NR_sendto};
+    f[i++] = (struct sock_filter){LD_ABS, 0, 0, 48}; /* args[4], low half */
+    f[i++] = (struct sock_filter){JEQ, 0, 3, 0};
+    f[i++] = (struct sock_filter){LD_ABS, 0, 0, 52}; /* high half */
+    f[i++] = (struct sock_filter){JEQ, 0, 1, 0};
+    f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
+    f[i++] = (struct sock_filter){RET, 0, 0, RET_TRAP | TRAP_DATA};
+    /* mprotect() to executable only, see emulate(). Last: its jump lands on the final ALLOW. */
     f[i++] = (struct sock_filter){JEQ, 0, 3, NR_mprotect};
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 32}; /* args[2], low half */
     f[i++] = (struct sock_filter){JSET, 0, 1, PROT_EXEC};
