@@ -258,9 +258,7 @@ static long drop_link(const char* host, const char* intermediate, const char* fi
 
 long l2s_unlinked(const char* host) {
     char intermediate[PATH_MAX], final[PATH_MAX];
-    struct kstat st;
-    if (sys(NR_newfstatat, AT_FDCWD, host, &st, AT_SYMLINK_NOFOLLOW) < 0 || (st.mode & S_IFMT) != S_IFLNK) return 0;
-    if (!resolve_link(host, intermediate, final)) return 0;
+    if (!resolve_link(host, intermediate, final)) return 0; /* readlink fails on anything but a symlink */
     return drop_link(host, intermediate, final);
 }
 
@@ -287,16 +285,21 @@ static long new_chain(const char* old, const char* dir, long dir_length, const c
     memcpy(intermediate, dir, dir_length);
     memcpy(intermediate + dir_length, PREFIX, sizeof(PREFIX) - 1);
     memcpy(intermediate + dir_length + sizeof(PREFIX) - 1, name, length_of(name));
-    /* The first free suffix; a dangling intermediate counts as free. */
+    /* The first free suffix: the intermediate is made, not probed for, so a taken one (EEXIST,
+     * a dangling one too) is told by the one syscall. */
+    long r;
     for (long suffix = 1;; suffix++) {
         if (suffix == 1000) return -EPERM;
         memcpy(intermediate + n, "0000", 5);
         with_count(intermediate, suffix, intermediate);
-        if (sys(NR_faccessat, AT_FDCWD, (long) intermediate, 0, 0) == -ENOENT) break;
+        memcpy(final, intermediate, n + 4);
+        memcpy(final + n + 4, ".0002", 6);
+        if ((r = sys(NR_symlinkat, (long) final, AT_FDCWD, (long) intermediate, 0)) != -EEXIST) break;
     }
-    memcpy(final, intermediate, n + 4);
-    memcpy(final + n + 4, ".0002", 6);
-    return sys(NR_renameat, AT_FDCWD, (long) old, AT_FDCWD, (long) final);
+    if (r < 0) return r;
+    if ((r = sys(NR_renameat, AT_FDCWD, (long) old, AT_FDCWD, (long) final)) < 0)
+        sys(NR_unlinkat, AT_FDCWD, (long) intermediate, 0, 0);
+    return r;
 }
 
 long l2s_link(const char* old, const char* new) {
@@ -312,6 +315,10 @@ long l2s_link(const char* old, const char* new) {
         if ((r = sys(NR_renameat, AT_FDCWD, final, AT_FDCWD, next)) < 0) return r;
         sys(NR_unlinkat, AT_FDCWD, intermediate, 0, 0);
         if ((r = sys(NR_symlinkat, next, AT_FDCWD, intermediate, 0)) < 0) return r;
+    } else if ((st.mode & S_IFMT) == S_IFLNK) {
+        /* A link to a symlink is a symlink with its target: moved into the store, a relative one would break. */
+        if (read_link(old, next) < 0) return -EIO;
+        return sys(NR_symlinkat, next, AT_FDCWD, new, 0);
     } else {
         char store[PATH_MAX], ino[24];
         long n = store_of(old, store);
@@ -326,8 +333,7 @@ long l2s_link(const char* old, const char* new) {
         if (r == -EXDEV || r == -ENOENT || r == -EACCES || r == -ENOTDIR)
             r = new_chain(old, old, base_name(old) - old, base_name(old), intermediate, final);
         if (r < 0) return r;
-        if ((r = sys(NR_symlinkat, final, AT_FDCWD, intermediate, 0)) < 0 ||
-            (r = sys(NR_symlinkat, intermediate, AT_FDCWD, old, 0)) < 0) {
+        if ((r = sys(NR_symlinkat, intermediate, AT_FDCWD, old, 0)) < 0) {
             sys(NR_unlinkat, AT_FDCWD, intermediate, 0, 0);
             sys(NR_renameat, AT_FDCWD, final, AT_FDCWD, old);
             return r;

@@ -2129,7 +2129,9 @@ long waiting(long nr, long a, long b, long c, long d, long e, long f) {
 static void on_our_stack(int sig, struct ksiginfo* info, struct kucontext* uc) {
     int slot = (int) (((char*) __builtin_frame_address(0) - stacks) / STACK_SIZE);
     struct kstack ours = {stacks + (long) slot * STACK_SIZE, 0, STACK_SIZE};
-    stack_switched[slot] = sys(NR_sigaltstack, &ours, &saved_stack[slot], 0, 0) == 0;
+    /* No guest sigaltstack (the frame's uc_stack says SS_DISABLE): a nested
+     * signal goes below sp, on our stack, and there is nothing to switch. */
+    stack_switched[slot] = !(uc->stack.flags & 2 /* SS_DISABLE */) && sys(NR_sigaltstack, &ours, &saved_stack[slot], 0, 0) == 0;
     open_signals(info, uc);
     trapped_from[slot] = hands_over(info) ? 0 : uc;
     on_sigsys(sig, info, uc);
