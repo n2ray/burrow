@@ -179,42 +179,44 @@ static int note_of(const char* intermediate, char* note) {
     return 1;
 }
 
-/* @host about to go, one link left of a chain kept beside it: the file takes
- * the place of that other link, and the chain is gone. A file is only ever
+/* @host about to go, the file @final of its chain at two links: the one link
+ * left gets the file and the chain is gone (1; 0 if there is none to give it
+ * to). Done before the count drops, which would be a rename, an unlink and a
+ * symlink for a chain gone at once. A chain kept beside its file: the file takes
+ * the place of that other link. A file is only ever
  * linked into place this way (git's objects: written, linked, the first name
  * removed), so it would otherwise stay a chain for good, with its .l2s.
  * entries in the directory. The link left is looked for beside the chain,
  * where the first name was (a clone's gc drops the clone's names, the
  * original's stay); not in the store's, whose links may be anywhere. */
-static void collapse(const char* host, const char* intermediate, const char* final) {
+static int collapse(const char* host, const char* intermediate, const char* final) {
     long dir_length = base_name(intermediate) - intermediate;
     long tail = (long) sizeof("/" STORE "/") - 1;
-    if (dir_length <= 1) return;
+    if (dir_length <= 1) return 0;
     if (dir_length >= tail && memcmp(intermediate + dir_length - tail, "/" STORE "/", tail) == 0) {
         /* In a store: the link left is one of the first two names, if they are still its. */
         char note[PATH_MAX], names[PATH_MAX], target[PATH_MAX];
-        if (!note_of(intermediate, note) || read_link(note, names) <= 0) return;
+        if (!note_of(intermediate, note) || read_link(note, names) <= 0) return 0;
         for (char* name = names; name != 0 && *name;) {
             char* end = name;
             while (*end && *end != '\n') end++;
             char* next = *end ? end + 1 : 0;
             *end = 0;
             if (!same(name, host) && read_link(name, target) > 0 && same(target, intermediate)) {
-                if (sys(NR_renameat, AT_FDCWD, final, AT_FDCWD, name) == 0) {
-                    sys(NR_unlinkat, AT_FDCWD, intermediate, 0, 0);
-                    sys(NR_unlinkat, AT_FDCWD, note, 0, 0);
-                }
-                return;
+                if (sys(NR_renameat, AT_FDCWD, final, AT_FDCWD, name) != 0) return 0;
+                sys(NR_unlinkat, AT_FDCWD, intermediate, 0, 0);
+                sys(NR_unlinkat, AT_FDCWD, note, 0, 0);
+                return 1;
             }
             name = next;
         }
-        return;
+        return 0;
     }
     char dir[PATH_MAX], other[PATH_MAX], target[PATH_MAX], buf[4096];
     memcpy(dir, intermediate, dir_length - 1);
     dir[dir_length - 1] = 0;
     long fd = sys(NR_openat, AT_FDCWD, dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
-    if (fd < 0) return;
+    if (fd < 0) return 0;
     int found = 0;
     for (long size; found < 2 && (size = sys(NR_getdents64, fd, buf, sizeof(buf), 0)) > 0;) {
         for (long at = 0; at < size; at += *(uint16_t*) (buf + at + 16)) {
@@ -232,8 +234,9 @@ static void collapse(const char* host, const char* intermediate, const char* fin
         }
     }
     sys(NR_close, fd, 0, 0, 0);
-    if (found != 1) return;
-    if (sys(NR_renameat, AT_FDCWD, final, AT_FDCWD, other) == 0) sys(NR_unlinkat, AT_FDCWD, intermediate, 0, 0);
+    if (found != 1 || sys(NR_renameat, AT_FDCWD, final, AT_FDCWD, other) != 0) return 0;
+    sys(NR_unlinkat, AT_FDCWD, intermediate, 0, 0);
+    return 1;
 }
 
 /* Drop the displaced name from a chain. rename looks it up before the
@@ -243,11 +246,11 @@ static long drop_link(const char* host, const char* intermediate, const char* fi
     long count = count_of(final) - 1;
     long r;
     if (count > 0) {
+        if (count == 1 && collapse(host, intermediate, final)) return 0;
         with_count(final, count, next);
         if ((r = sys(NR_renameat, AT_FDCWD, final, AT_FDCWD, next)) < 0) return r;
         sys(NR_unlinkat, AT_FDCWD, intermediate, 0, 0);
         if ((r = sys(NR_symlinkat, next, AT_FDCWD, intermediate, 0)) < 0) return r;
-        if (count == 1) collapse(host, intermediate, next);
         return 0;
     }
     char note[PATH_MAX];
