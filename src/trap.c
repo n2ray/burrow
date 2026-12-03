@@ -35,11 +35,11 @@ static const uint16_t trapped[] = {
     NR_open_tree, NR_move_mount, NR_fsopen, NR_fsconfig, NR_fsmount, NR_fspick, NR_mount_setattr,
 };
 
-/* Trapped only with --robust: their ledger (managed-maps.c) has no reader without it. Without,
- * mprotect traps for PROT_EXEC alone (execmod, do_mprotect()) and the rest runs in the kernel. */
-static const uint16_t robust_only[] = {
-    NR_mmap, NR_munmap, 216 /* mremap */, 233 /* madvise */, NR_mprotect, NR_set_robust_list, NR_get_robust_list,
-};
+/* Trapped only with --robust: their ledger (managed-maps.c) has no reader without it. munmap and mremap
+ * cannot be range-filtered. mmap (shared or fixed only) is conditional below. madvise never traps: the ledger
+ * only cares that a view exists, and mark_owner() re-verifies it against /proc/<tid>/maps at owner death.
+ * mprotect traps for PROT_EXEC alone (execmod, do_mprotect()), with or without --robust. */
+static const uint16_t robust_only[] = {NR_munmap, 216 /* mremap */, NR_set_robust_list, NR_get_robust_list};
 
 struct sock_filter {
     uint16_t code;
@@ -62,6 +62,7 @@ struct sock_filter {
 #define SIOCGIFNAME 0x8910u
 #define SIOCGIFCOUNT 0x8938u
 #define EXEC_STACK 0x01000007u /* PROT_READ | PROT_WRITE | PROT_EXEC | PROT_GROWSDOWN */
+#define MMAP_TRAPPED 0x100011u /* MAP_SHARED (also _VALIDATE) | MAP_FIXED | MAP_FIXED_NOREPLACE */
 #define N_TRAPPED (sizeof(trapped) / sizeof(*trapped))
 #define N_ROBUST (sizeof(robust_only) / sizeof(*robust_only))
 #define TCGETS 0x5401u
@@ -80,15 +81,16 @@ long install_filter(void) {
      * uncacheable, and every syscall would run the whole filter. Stage 2 is for the others. */
     static const uint16_t conditional[] = {NR_ioctl, NR_ppoll, NR_epoll_pwait, NR_epoll_pwait2, NR_pselect6,
                                            NR_lseek, NR_getsockopt, NR_socket, NR_prctl, NR_clone,
-                                           NR_mprotect /* last: trapped outright with --robust */};
+                                           NR_mprotect, NR_mmap /* last: only with --robust */};
     enum { N_COND = sizeof(conditional) / sizeof(*conditional), N_MAX = N_TRAPPED + N_ROBUST };
     _Static_assert(N_COND + N_MAX < 255, "jt is 8 bit");
     uint16_t trapping[N_MAX];
     unsigned n_trap = N_TRAPPED, n_cond = N_COND;
     memcpy(trapping, trapped, sizeof trapped);
-    if (cfg.robust) memcpy(trapping + n_trap, robust_only, sizeof robust_only), n_trap += N_ROBUST, n_cond--;
+    if (cfg.robust) memcpy(trapping + n_trap, robust_only, sizeof robust_only), n_trap += N_ROBUST;
+    else n_cond--;
     unsigned n_watched = n_cond + n_trap;
-    struct sock_filter f[12 + N_COND + 2 * N_MAX + 82];
+    struct sock_filter f[12 + N_COND + 2 * N_MAX + 87];
     int i = 0;
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 4}; /* arch */
     f[i++] = (struct sock_filter){JEQ, 1, 0, AUDIT_ARCH_AARCH64};
@@ -173,7 +175,14 @@ long install_filter(void) {
     f[i++] = (struct sock_filter){JSET, 0, 1, CLONE_NAMESPACES};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_TRAP | TRAP_DATA};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
-    /* mprotect() to executable only (without --robust), see emulate(). */
+    /* mmap() that is shared or fixed only (--robust): the ledger tracks shared anonymous views and
+     * forgets one a MAP_FIXED mapping replaces. A private, non-fixed mapping lands in free space. */
+    f[i++] = (struct sock_filter){JEQ, 0, 4, NR_mmap};
+    f[i++] = (struct sock_filter){LD_ABS, 0, 0, 40}; /* args[3], low half */
+    f[i++] = (struct sock_filter){JSET, 0, 1, MMAP_TRAPPED};
+    f[i++] = (struct sock_filter){RET, 0, 0, RET_TRAP | TRAP_DATA};
+    f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
+    /* mprotect() to executable only, see emulate(). */
     f[i++] = (struct sock_filter){JEQ, 0, 3, NR_mprotect};
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 32}; /* args[2], low half */
     f[i++] = (struct sock_filter){JSET, 0, 1, PROT_EXEC};

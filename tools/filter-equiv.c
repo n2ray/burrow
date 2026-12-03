@@ -51,12 +51,14 @@ static uint32_t run(const struct sf* f, int len, const struct data* d) {
 static long cases, diff, trap, allow, other;
 static struct sf o[1024], nw[1024];
 static int no, nn;
-/* The one change expected without --robust: these nrs no longer trap (mprotect: unless it adds PROT_EXEC). */
+/* The one change expected with --robust (without: none): these calls no longer trap. madvise (233) never;
+ * mmap (222) unless flags (args[3]) have MAP_SHARED(_VALIDATE) 0x01, MAP_FIXED 0x10 or MAP_FIXED_NOREPLACE 0x100000;
+ * mprotect (226) unless prot (args[2]) has PROT_EXEC. */
 static uint32_t expected(const struct data* d, uint32_t x) {
-    static const int lost[] = {222 /* mmap */, 215, 216, 233, 99 /* set_robust_list */, 100, 226 /* mprotect */};
-    if (robust || (x & 0x7fff0000) != 0x30000) return x;
-    for (int j = 0; j < 7; j++)
-        if (d->nr == lost[j] && !(lost[j] == 226 && (uint32_t) d->args[2] & 4)) return RETALLOW;
+    if (!robust || (x & 0x7fff0000) != 0x30000) return x;
+    if (d->nr == 233) return RETALLOW;
+    if (d->nr == 222 && !((uint32_t) d->args[3] & 0x100011)) return RETALLOW;
+    if (d->nr == 226 && !((uint32_t) d->args[2] & 4)) return RETALLOW;
     return x;
 }
 static void check(const struct data* d) {
@@ -71,7 +73,7 @@ static void check(const struct data* d) {
 }
 int main(int argc, char** argv) {
     robust = argc > 1; /* any argument: the new filter for --robust */
-    no = old_filter(o, 1), nn = new_filter(nw, robust);
+    no = old_filter(o, robust), nn = new_filter(nw, robust);
     /* every constant either filter compares with, +-1, with high-half twists */
     static uint64_t V[8192];
     int nv = 0;
