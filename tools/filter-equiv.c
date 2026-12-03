@@ -13,6 +13,7 @@ struct data { int32_t nr; uint32_t arch; uint64_t ip; uint64_t args[6]; };
 #include "burrow.h"
 #undef sys
 char burrow_gadget[64] __attribute__((aligned(4)));
+struct config cfg;
 static struct sf got[1024];
 static int n;
 #define sys(n, a, b, c, d) cap((long) (n), (long) (a), (long) (b), (long) (c), (long) (d))
@@ -24,10 +25,11 @@ static long cap(long nr, long a, long b, long c, long d) {
     return 0;
 }
 #include SECTION
-int CAPFN(struct sf* out) { install_filter(); memcpy(out, got, n * sizeof *got); return n; }
+int CAPFN(struct sf* out, int robust) { cfg.robust = robust; install_filter(); memcpy(out, got, n * sizeof *got); return n; }
 #else
 #define RETALLOW 0x7fff0000u
-int old_filter(struct sf*), new_filter(struct sf*);
+int old_filter(struct sf*, int), new_filter(struct sf*, int);
+static int robust;
 extern char burrow_gadget[];
 static uint32_t run(const struct sf* f, int len, const struct data* d) {
     uint32_t a = 0;
@@ -49,8 +51,16 @@ static uint32_t run(const struct sf* f, int len, const struct data* d) {
 static long cases, diff, trap, allow, other;
 static struct sf o[1024], nw[1024];
 static int no, nn;
+/* The one change expected without --robust: these nrs no longer trap (mprotect: unless it adds PROT_EXEC). */
+static uint32_t expected(const struct data* d, uint32_t x) {
+    static const int lost[] = {222 /* mmap */, 215, 216, 233, 99 /* set_robust_list */, 100, 226 /* mprotect */};
+    if (robust || (x & 0x7fff0000) != 0x30000) return x;
+    for (int j = 0; j < 7; j++)
+        if (d->nr == lost[j] && !(lost[j] == 226 && (uint32_t) d->args[2] & 4)) return RETALLOW;
+    return x;
+}
 static void check(const struct data* d) {
-    uint32_t x = run(o, no, d), y = run(nw, nn, d);
+    uint32_t x = expected(d, run(o, no, d)), y = run(nw, nn, d);
     cases++;
     if (x != y && diff++ < 10)
         printf("DIFF arch=%x nr=%d ip=%llx a0=%llx a1=%llx a2=%llx: %x vs %x\n", d->arch, d->nr, (unsigned long long) d->ip,
@@ -59,8 +69,9 @@ static void check(const struct data* d) {
     else if ((x & 0x7fff0000) == 0x30000) trap++;
     else other++;
 }
-int main(void) {
-    no = old_filter(o), nn = new_filter(nw);
+int main(int argc, char** argv) {
+    robust = argc > 1; /* any argument: the new filter for --robust */
+    no = old_filter(o, 1), nn = new_filter(nw, robust);
     /* every constant either filter compares with, +-1, with high-half twists */
     static uint64_t V[8192];
     int nv = 0;

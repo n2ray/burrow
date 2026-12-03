@@ -28,13 +28,17 @@ static const uint16_t trapped[] = {
     NR_execve, NR_renameat2, NR_execveat, NR_statx, NR_openat2, NR_faccessat2, NR_fchmodat2, NR_sendmsg,
     NR_sendto, NR_recvfrom, NR_getsockname, NR_getpeername, NR_shmget, NR_shmctl, NR_shmat, NR_shmdt, NR_chroot,
     NR_semget, NR_semctl, NR_semtimedop, NR_semop, NR_msgget, NR_msgctl, NR_msgrcv, NR_msgsnd,
-    NR_mmap, NR_munmap, 216 /* mremap */, 233 /* madvise */, NR_mprotect,
-    NR_set_robust_list, NR_get_robust_list,
     NR_clone3, /* ENOSYS, as under Android: CLONE_CLEAR_SIGHAND would drop our handler */
     NR_mount, NR_umount2, NR_unshare, 41 /* pivot_root */,
     /* ENOSYS: the new mount API takes paths we would not translate (libglnx,
      * Flatpak's, opened the host's root with open_tree()), and falls back. */
     NR_open_tree, NR_move_mount, NR_fsopen, NR_fsconfig, NR_fsmount, NR_fspick, NR_mount_setattr,
+};
+
+/* Trapped only with --robust: their ledger (managed-maps.c) has no reader without it. Without,
+ * mprotect traps for PROT_EXEC alone (execmod, do_mprotect()) and the rest runs in the kernel. */
+static const uint16_t robust_only[] = {
+    NR_mmap, NR_munmap, 216 /* mremap */, 233 /* madvise */, NR_mprotect, NR_set_robust_list, NR_get_robust_list,
 };
 
 struct sock_filter {
@@ -59,6 +63,7 @@ struct sock_filter {
 #define SIOCGIFCOUNT 0x8938u
 #define EXEC_STACK 0x01000007u /* PROT_READ | PROT_WRITE | PROT_EXEC | PROT_GROWSDOWN */
 #define N_TRAPPED (sizeof(trapped) / sizeof(*trapped))
+#define N_ROBUST (sizeof(robust_only) / sizeof(*robust_only))
 #define TCGETS 0x5401u
 #define TCSETS 0x5402u
 #define TCSETSW 0x5403u
@@ -74,17 +79,23 @@ long install_filter(void) {
      * which the kernel (5.11+) caches per nr: reading the IP or an argument makes an nr
      * uncacheable, and every syscall would run the whole filter. Stage 2 is for the others. */
     static const uint16_t conditional[] = {NR_ioctl, NR_ppoll, NR_epoll_pwait, NR_epoll_pwait2, NR_pselect6,
-                                           NR_lseek, NR_getsockopt, NR_socket, NR_prctl, NR_clone};
-    enum { N_COND = sizeof(conditional) / sizeof(*conditional), N_WATCHED = N_COND + N_TRAPPED };
-    _Static_assert(N_WATCHED < 255, "jt is 8 bit");
-    struct sock_filter f[12 + N_WATCHED + N_TRAPPED + 82];
+                                           NR_lseek, NR_getsockopt, NR_socket, NR_prctl, NR_clone,
+                                           NR_mprotect /* last: trapped outright with --robust */};
+    enum { N_COND = sizeof(conditional) / sizeof(*conditional), N_MAX = N_TRAPPED + N_ROBUST };
+    _Static_assert(N_COND + N_MAX < 255, "jt is 8 bit");
+    uint16_t trapping[N_MAX];
+    unsigned n_trap = N_TRAPPED, n_cond = N_COND;
+    memcpy(trapping, trapped, sizeof trapped);
+    if (cfg.robust) memcpy(trapping + n_trap, robust_only, sizeof robust_only), n_trap += N_ROBUST, n_cond--;
+    unsigned n_watched = n_cond + n_trap;
+    struct sock_filter f[12 + N_COND + 2 * N_MAX + 82];
     int i = 0;
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 4}; /* arch */
     f[i++] = (struct sock_filter){JEQ, 1, 0, AUDIT_ARCH_AARCH64};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 0}; /* nr */
-    for (unsigned t = 0; t < N_WATCHED; t++)
-        f[i++] = (struct sock_filter){JEQ, (uint8_t) (N_WATCHED - t), 0, t < N_COND ? conditional[t] : trapped[t - N_COND]};
+    for (unsigned t = 0; t < n_watched; t++)
+        f[i++] = (struct sock_filter){JEQ, (uint8_t) (n_watched - t), 0, t < n_cond ? conditional[t] : trapping[t - n_cond]};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 12}; /* instruction pointer, high half */
     f[i++] = (struct sock_filter){JEQ, 0, 4, (uint32_t) (gadget >> 32)};
@@ -93,8 +104,8 @@ long install_filter(void) {
     f[i++] = (struct sock_filter){JEQ, 0, 1, (uint32_t) gadget};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 0}; /* nr */
-    for (unsigned t = 0; t < N_TRAPPED; t++)
-        f[i++] = (struct sock_filter){JEQ, (uint8_t) (N_TRAPPED - t + 1), 0, trapped[t]};
+    for (unsigned t = 0; t < n_trap; t++)
+        f[i++] = (struct sock_filter){JEQ, (uint8_t) (n_trap - t + 1), 0, trapping[t]};
     /* getsockopt(), only for SO_PEERCRED: the ids it reports are real. */
     f[i++] = (struct sock_filter){JEQ, 2, 6, NR_getsockopt};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW}; /* unused: keeps the jumps above to RET_TRAP */
@@ -157,15 +168,15 @@ long install_filter(void) {
         f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
     }
     /* clone() into new namespaces only, see do_clone(). */
-    f[i++] = (struct sock_filter){JEQ, 0, 3, NR_clone};
+    f[i++] = (struct sock_filter){JEQ, 0, 4, NR_clone};
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 16}; /* args[0], low half */
     f[i++] = (struct sock_filter){JSET, 0, 1, CLONE_NAMESPACES};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_TRAP | TRAP_DATA};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
-    /* mprotect() of an executable stack only, see do_mprotect(). */
+    /* mprotect() to executable only (without --robust), see emulate(). */
     f[i++] = (struct sock_filter){JEQ, 0, 3, NR_mprotect};
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 32}; /* args[2], low half */
-    f[i++] = (struct sock_filter){JEQ, 0, 1, EXEC_STACK};
+    f[i++] = (struct sock_filter){JSET, 0, 1, PROT_EXEC};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_TRAP | TRAP_DATA};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
     struct {

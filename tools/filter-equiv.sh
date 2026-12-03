@@ -11,4 +11,5 @@ for v in old new; do
     clang -O1 -w -Isrc -DCAP -DSECTION=\"$t/$v.h\" -Dinstall_filter=${v}_install -DCAPFN=${v}_filter -c tools/filter-equiv.c -o $t/$v.o
 done
 clang -O1 -w -o $t/eq tools/filter-equiv.c $t/old.o $t/new.o -Wl,--allow-multiple-definition
-$t/eq
+$t/eq robust # --robust: no difference at all
+$t/eq        # without: only the mmap family and mprotect-without-PROT_EXEC stop trapping
