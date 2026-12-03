@@ -455,6 +455,19 @@ static long probe(const char* guest, int follow, char* host, char* resolved) {
     return r == 0 || r == -ENOENT || r == -ENOTDIR || r == -EACCES ? r : -ELOOP;
 }
 
+/* The directory the last skip_prefix() bisection found (@clean_length bytes of clean_dir). */
+static char clean_dir[512];
+static long clean_length;
+
+/* Whether the directory of the first @s bytes of the plain guest path @c has no
+ * symlink on the way, and no binding left to the kernel (@dir and @host: scratch). */
+static int clean_prefix(const char* c, long s, char* dir, char* host) {
+    memcpy(dir, c, s);
+    dir[s] = 0;
+    const struct bind* b = binding_of(dir, s);
+    return (b == 0 || b->walked) && host_of(dir, s, host) >= 0 && no_symlinks(host, 1, O_DIRECTORY) == 0;
+}
+
 /* When the plain absolute guest path @c (@n bytes) has a directory with no
  * symlink on the way (one openat2 proves it), the walk can start there: @out
  * (@m bytes) becomes that directory and @rest its last component, instead of a
@@ -470,7 +483,32 @@ static void skip_prefix(const char* c, long n, char* rest, long* rest_length, ch
     char dir[PATH_MAX], host[PATH_MAX];
     memcpy(dir, c, slash);
     dir[slash] = 0;
-    if (host_of(dir, slash, host) < 0 || no_symlinks(host, 1, O_DIRECTORY) != 0) return;
+    if (host_of(dir, slash, host) < 0 || no_symlinks(host, 1, O_DIRECTORY) != 0) {
+        /* A symlink in it (dosdevices/c: in a Wine prefix): start at the longest directory
+         * before it with none, so that the walk does not stat every component from the
+         * root. The last one found first (a caller asks for the same path again and again),
+         * else by bisection (a prefix of a clean directory is clean). */
+        unsigned short cut[PATH_MAX / 2 + 1];
+        long k = 0, lo = 0, hi;
+        for (long i = 1; i < slash; i++)
+            if (c[i] == '/') cut[++k] = i;
+        cut[++k] = slash;
+        long kept = clean_length; /* a thread may write it meanwhile: c is compared, so a torn name does no harm */
+        if (kept > 0 && kept < slash && c[kept] == '/' && memcmp(c, clean_dir, kept) == 0 && clean_prefix(c, kept, dir, host)) {
+            slash = kept;
+        } else {
+            for (hi = k; hi - lo > 1;) {
+                long mid = (lo + hi) / 2;
+                if (clean_prefix(c, cut[mid], dir, host)) lo = mid;
+                else hi = mid;
+            }
+            if (lo == 0) return;
+            slash = cut[lo];
+            if (slash < (long) sizeof(clean_dir)) memcpy(clean_dir, c, slash), clean_length = slash;
+        }
+        memcpy(dir, c, slash);
+        dir[slash] = 0;
+    }
     memcpy(out, dir, slash + 1);
     *m = slash;
     *rest_length = n - slash - 1;
