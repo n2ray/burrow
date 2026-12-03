@@ -9,14 +9,27 @@
  * Link contents are host paths. A link shows as the file itself to stat(),
  * with the count as its number of links.
  *
- * New chains keep their intermediate and file in the rootfs's /.l2s, named
- * after the inode, so a link never adds or renames entries in the directory
- * linked from: copies with hard links (cp -al, rsync -H, pressure-vessel)
- * walk it as they link. Where the rootfs is another filesystem, the chain
- * stays beside the file, as proot made it. So does a file outside the rootfs
- * (in a binding): the store would make it depend on the rootfs, and a backup,
- * a move or a new rootfs would leave its links dangling (git's objects in a
- * bound home: every one is linked into place).
+ * New chains keep their intermediate and file in a store, /.l2s of the tree
+ * the file is in, named after the inode, so a link never adds or renames
+ * entries in the directory linked from: copies with hard links (cp -al,
+ * rsync -H, pressure-vessel) walk it as they link, and removing a tree
+ * removes what its listing shows (a chain beside the file is listed with it:
+ * rm -r of a directory linked into another one removed the intermediates as
+ * files, leaving the others' names dangling and files the directory could
+ * not be removed for). The trees are the rootfs and each directory bound for
+ * the guest to keep its own files in (-B, the home): a store of its own, so
+ * that a backup, a move or a new rootfs takes the links along (git's objects
+ * in a bound home: every one is linked into place). Elsewhere (a binding
+ * left to the kernel, another filesystem) the chain stays beside the file,
+ * as proot made it.
+ *
+ * A file is mostly linked to be put in place or copied: written, linked,
+ * the first name removed (git's objects), or linked into a copy that goes
+ * again (pressure-vessel's). So a chain down to one link becomes the plain
+ * file again, at the name left. A chain in a store remembers its first two
+ * names to find it by:
+ *
+ *   <store>/.l2s.<ino>0001.names -> "<old>\n<new>"   (a symlink as a note)
  */
 
 #include "burrow.h"
@@ -27,6 +40,24 @@
 static long read_link(const char* host, char* out) {
     long n = sys(NR_readlinkat, AT_FDCWD, host, out, PATH_MAX - 1);
     if (n >= 0) out[n] = 0;
+    return n;
+}
+
+/* The store of the tree the host path @host is in, with a slash at its end, into @store; its length, 0 if none. */
+static long store_of(const char* host, char* store) {
+    const char* tree = 0;
+    long best = 0;
+    int walked = 1;
+    if (memcmp(host, cfg.root, cfg.root_length) == 0 && host[cfg.root_length] == '/') tree = cfg.root, best = cfg.root_length;
+    for (int i = 0; i < cfg.bind_count; i++) {
+        const struct bind* b = &cfg.binds[i];
+        if (b->host_length <= best || memcmp(host, b->host, b->host_length) != 0 || host[b->host_length] != '/') continue;
+        tree = b->host, best = b->host_length, walked = b->walked;
+    }
+    long n = best + (long) sizeof("/" STORE "/") - 1;
+    if (tree == 0 || !walked || n >= PATH_MAX) return 0;
+    memcpy(store, tree, best);
+    memcpy(store + best, "/" STORE "/", sizeof("/" STORE "/"));
     return n;
 }
 
@@ -65,18 +96,24 @@ int l2s_file(const char* host, char* final) {
     return resolve_link(host, intermediate, final);
 }
 
+/* Whether @dirfd is a directory with a store in it: the rootfs's root, or that of a binding with one (store_of()). */
 static int is_root(long dirfd) {
     struct kstat dir, root;
-    return sys(NR_fstat, dirfd, (long) &dir, 0, 0) == 0 &&
-           sys(NR_newfstatat, AT_FDCWD, (long) cfg.root, (long) &root, 0) == 0 && dir.dev == root.dev &&
-           dir.ino == root.ino;
+    if (sys(NR_fstat, dirfd, (long) &dir, 0, 0) != 0) return 0;
+    if (sys(NR_newfstatat, AT_FDCWD, (long) cfg.root, (long) &root, 0) == 0 && dir.dev == root.dev && dir.ino == root.ino)
+        return 1;
+    for (int i = 0; i < cfg.bind_count; i++)
+        if (cfg.binds[i].walked && sys(NR_newfstatat, AT_FDCWD, (long) cfg.binds[i].host, (long) &root, 0) == 0 &&
+            dir.dev == root.dev && dir.ino == root.ino)
+            return 1;
+    return 0;
 }
 
 /* The entries of faked hard links among the @size bytes getdents64() read
  * from @dirfd into @buf, typed as the files they are: programs trust d_type
  * (pressure-vessel reads every DT_LNK one, crashing on its NULL target). As
  * readlink() tells them apart: a link to an intermediate, not to a file.
- * Drops the store from the rootfs's root; returns the bytes left. */
+ * Drops the store from the listing of its tree's root; returns the bytes left. */
 long l2s_dirents(long dirfd, char* buf, long size) {
     char target[PATH_MAX];
     for (long at = 0, next; at < size; at = next) {
@@ -133,6 +170,15 @@ int l2s_statx(const char* host, long flags, long mask, struct kstatx* stx) {
     return 1;
 }
 
+/* The note of the chain with @intermediate in a store, into @note; 0 if the name is too long. */
+static int note_of(const char* intermediate, char* note) {
+    long n = length_of(intermediate);
+    if (n + (long) sizeof(".names") > PATH_MAX) return 0;
+    memcpy(note, intermediate, n);
+    memcpy(note + n, ".names", sizeof(".names"));
+    return 1;
+}
+
 /* @host about to go, one link left of a chain kept beside it: the file takes
  * the place of that other link, and the chain is gone. A file is only ever
  * linked into place this way (git's objects: written, linked, the first name
@@ -142,10 +188,28 @@ int l2s_statx(const char* host, long flags, long mask, struct kstatx* stx) {
  * original's stay); not in the store's, whose links may be anywhere. */
 static void collapse(const char* host, const char* intermediate, const char* final) {
     long dir_length = base_name(intermediate) - intermediate;
-    long store_length = cfg.root_length + (long) sizeof("/" STORE "/") - 1;
-    if (dir_length <= 1 || (dir_length == store_length && memcmp(intermediate, cfg.root, cfg.root_length) == 0 &&
-                            memcmp(intermediate + cfg.root_length, "/" STORE "/", sizeof("/" STORE "/") - 1) == 0))
+    long tail = (long) sizeof("/" STORE "/") - 1;
+    if (dir_length <= 1) return;
+    if (dir_length >= tail && memcmp(intermediate + dir_length - tail, "/" STORE "/", tail) == 0) {
+        /* In a store: the link left is one of the first two names, if they are still its. */
+        char note[PATH_MAX], names[PATH_MAX], target[PATH_MAX];
+        if (!note_of(intermediate, note) || read_link(note, names) <= 0) return;
+        for (char* name = names; name != 0 && *name;) {
+            char* end = name;
+            while (*end && *end != '\n') end++;
+            char* next = *end ? end + 1 : 0;
+            *end = 0;
+            if (!same(name, host) && read_link(name, target) > 0 && same(target, intermediate)) {
+                if (sys(NR_renameat, AT_FDCWD, final, AT_FDCWD, name) == 0) {
+                    sys(NR_unlinkat, AT_FDCWD, intermediate, 0, 0);
+                    sys(NR_unlinkat, AT_FDCWD, note, 0, 0);
+                }
+                return;
+            }
+            name = next;
+        }
         return;
+    }
     char dir[PATH_MAX], other[PATH_MAX], target[PATH_MAX], buf[4096];
     memcpy(dir, intermediate, dir_length - 1);
     dir[dir_length - 1] = 0;
@@ -186,6 +250,8 @@ static long drop_link(const char* host, const char* intermediate, const char* fi
         if (count == 1) collapse(host, intermediate, next);
         return 0;
     }
+    char note[PATH_MAX];
+    if (note_of(intermediate, note)) sys(NR_unlinkat, AT_FDCWD, note, 0, 0); /* none beside a file */
     sys(NR_unlinkat, AT_FDCWD, intermediate, 0, 0);
     return sys(NR_unlinkat, AT_FDCWD, final, 0, 0);
 }
@@ -236,6 +302,7 @@ static long new_chain(const char* old, const char* dir, long dir_length, const c
 long l2s_link(const char* old, const char* new) {
     char intermediate[PATH_MAX], final[PATH_MAX], next[PATH_MAX];
     struct kstat st;
+    int stored = 0;
     long r = sys(NR_newfstatat, AT_FDCWD, old, &st, AT_SYMLINK_NOFOLLOW);
     if (r < 0) return r;
     if ((st.mode & S_IFMT) == S_IFDIR) return -EPERM;
@@ -247,18 +314,16 @@ long l2s_link(const char* old, const char* new) {
         if ((r = sys(NR_symlinkat, next, AT_FDCWD, intermediate, 0)) < 0) return r;
     } else {
         char store[PATH_MAX], ino[24];
-        long n = cfg.root_length + (long) sizeof("/" STORE "/") - 1;
+        long n = store_of(old, store);
         format_unsigned(ino, st.ino);
-        int inside = memcmp(old, cfg.root, cfg.root_length) == 0 && old[cfg.root_length] == '/';
-        if (!inside) r = -EXDEV; /* beside it, below */
-        else if (n < PATH_MAX) {
-            memcpy(store, cfg.root, cfg.root_length);
-            memcpy(store + cfg.root_length, "/" STORE "/", n - cfg.root_length + 1);
+        r = -EXDEV; /* no store: beside it, below */
+        if (n > 0) {
             r = new_chain(old, store, n, ino, intermediate, final);
             if (r == -ENOENT && sys(NR_mkdirat, AT_FDCWD, store, 0700, 0) == 0)
                 r = new_chain(old, store, n, ino, intermediate, final);
+            stored = r >= 0;
         }
-        if (n >= PATH_MAX || r == -EXDEV || r == -ENOENT || r == -EACCES)
+        if (r == -EXDEV || r == -ENOENT || r == -EACCES || r == -ENOTDIR)
             r = new_chain(old, old, base_name(old) - old, base_name(old), intermediate, final);
         if (r < 0) return r;
         if ((r = sys(NR_symlinkat, final, AT_FDCWD, intermediate, 0)) < 0 ||
@@ -270,5 +335,16 @@ long l2s_link(const char* old, const char* new) {
     }
     r = sys(NR_symlinkat, intermediate, AT_FDCWD, new, 0);
     if (r < 0) l2s_unlinked(old);
+    else if (stored) {
+        /* The two names, for collapse(). Without the note the chain stays one, which works as well. */
+        char note[PATH_MAX], names[PATH_MAX];
+        long o = length_of(old), w = length_of(new);
+        if (o + 1 + w < PATH_MAX && note_of(intermediate, note)) {
+            memcpy(names, old, o);
+            names[o] = '\n';
+            memcpy(names + o + 1, new, w + 1);
+            sys(NR_symlinkat, names, AT_FDCWD, note, 0);
+        }
+    }
     return r;
 }
