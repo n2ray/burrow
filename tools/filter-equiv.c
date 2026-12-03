@@ -55,7 +55,9 @@ static int no, nn;
  * mmap (222) unless flags (args[3]) have MAP_SHARED(_VALIDATE) 0x01, MAP_FIXED 0x10 or MAP_FIXED_NOREPLACE 0x100000;
  * mprotect (226) unless prot (args[2]) has PROT_EXEC. */
 static uint32_t expected(const struct data* d, uint32_t x) {
-    if (!robust || (x & 0x7fff0000) != 0x30000) return x;
+    if ((x & 0x7fff0000) != 0x30000) return x;
+    if (d->nr == 206 && d->args[4] == 0) return RETALLOW; /* sendto without a destination, both modes */
+    if (!robust) return x;
     if (d->nr == 233) return RETALLOW;
     if (d->nr == 222 && !((uint32_t) d->args[3] & 0x100011)) return RETALLOW;
     if (d->nr == 226 && !((uint32_t) d->args[2] & 4)) return RETALLOW;
