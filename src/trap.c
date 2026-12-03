@@ -1991,6 +1991,10 @@ static long emulate(long nr, const uint64_t* x) {
     return -ENOSYS;
 }
 
+#define STACKS 32
+#define STACK_SIZE (128 * 1024)
+static char* stacks;
+
 /* -- Statistics (-s) -------------------------------------------------------------------------- */
 
 /* Per syscall, shared by all the guest's processes through a MAP_SHARED file:
@@ -1998,9 +2002,22 @@ static long emulate(long nr, const uint64_t* x) {
  * switching included) and in the emulation alone. */
 #define STATS_MAGIC 0x31737473776f7262ull /* "burwsts1" */
 #define STATS_SYSCALLS 512
+/* After the counters, a ring of the guest paths of every 16th trap of the
+ * path-taking syscalls (sample_path()): head counts the slots taken, a slot
+ * is whole when its seq is its index + 1 (one being written says 0). */
+#define STATS_RING 1024
+#define SAMPLE_PATH 104
+struct sample {
+    uint64_t seq;
+    uint32_t nr, walk; /* walk: the slow walk was taken */
+    uint64_t ticks;    /* in the emulation */
+    char path[SAMPLE_PATH];
+};
 struct stats {
     uint64_t magic, frequency;
     uint64_t count[STATS_SYSCALLS], total[STATS_SYSCALLS], emulated[STATS_SYSCALLS];
+    uint64_t head;
+    struct sample ring[STATS_RING];
 };
 static struct stats* stats;
 
@@ -2032,8 +2049,16 @@ uint64_t stats_start(void) {
     return stats ? ticks() : 0;
 }
 
+static char walked[STACKS + 1]; /* per stack of ours (the last: none): the trap in progress took the walk */
+
+static int stack_slot(void) {
+    char* here = (char*) __builtin_frame_address(0);
+    return stacks && here >= stacks && here < stacks + (long) STACKS * STACK_SIZE ? (int) ((here - stacks) / STACK_SIZE) : STACKS;
+}
+
 void stats_step(int step, uint64_t start) {
     if (stats == 0) return;
+    if (step == STATS_WALK) walked[stack_slot()] = 1;
     __atomic_fetch_add(&stats->count[step], 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&stats->total[step], ticks() - start, __ATOMIC_RELAXED);
 }
@@ -2042,6 +2067,55 @@ static void count(const struct ksiginfo* info, uint64_t* sums, uint64_t start) {
     if (info->code != SYS_SECCOMP || info->errno_ != TRAP_DATA || (unsigned) info->syscall >= STATS_SYSCALLS) return;
     if (sums == stats->total) __atomic_fetch_add(&stats->count[info->syscall], 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&sums[info->syscall], ticks() - start, __ATOMIC_RELAXED);
+}
+
+/* The path of a trap to sample (one in 16 of its syscall), 0 if none. */
+static const char* sampled_path(long nr, const uint64_t* x, long* dirfd) {
+    *dirfd = (long) (int) x[0];
+    switch (nr) {
+    case NR_getxattr: case NR_lgetxattr: case NR_listxattr: case NR_llistxattr:
+        *dirfd = AT_FDCWD;
+        break;
+    case NR_openat: case NR_openat2: case NR_newfstatat: case NR_statx: case NR_faccessat: case NR_faccessat2:
+    case NR_unlinkat: case NR_linkat: case NR_readlinkat:
+        x++;
+        break;
+    default:
+        return 0;
+    }
+    return (__atomic_load_n(&stats->count[nr], __ATOMIC_RELAXED) & 15) == 0 ? (const char*) *x : 0;
+}
+
+/* Into the ring without a lock. The guest's string is read with
+ * process_vm_readv (a bad pointer just ends it), made absolute if relative,
+ * cut to its tail if long. */
+static void sample_path(long nr, const char* guest, long dirfd, uint64_t spent, int walk) {
+    char in[PATH_MAX], out[PATH_MAX];
+    struct {
+        void* base;
+        size_t length;
+    } local = {in, PATH_MAX - 1}, remote = {(void*) guest, PATH_MAX - 1};
+    long n = sys6(NR_process_vm_readv, sys(NR_getpid, 0, 0, 0, 0), (long) &local, 1, (long) &remote, 1, 0);
+    if (n <= 0) return;
+    in[n] = 0;
+    if (in[0] == 0 || (long) length_of(in) == n) return; /* empty, or no end within the readable bytes */
+    const char* p = in;
+    if (in[0] != '/' && guest_absolute(dirfd, in, out) == 0) p = out;
+    uint64_t i = __atomic_fetch_add(&stats->head, 1, __ATOMIC_RELAXED);
+    struct sample* s = &stats->ring[i % STATS_RING];
+    __atomic_store_n(&s->seq, 0, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    s->nr = (uint32_t) nr;
+    s->walk = (uint32_t) walk;
+    s->ticks = spent;
+    unsigned long len = length_of(p);
+    if (len >= SAMPLE_PATH) {
+        memcpy(s->path, "...", 3);
+        memcpy(s->path + 3, p + len - (SAMPLE_PATH - 4), SAMPLE_PATH - 3);
+    } else {
+        memcpy(s->path, p, len + 1);
+    }
+    __atomic_store_n(&s->seq, i + 1, __ATOMIC_RELEASE);
 }
 
 /* -- Handler ------------------------------------------------------------------------------- */
@@ -2075,9 +2149,18 @@ static __attribute__((noinline)) void on_sigsys(int sig, struct ksiginfo* info, 
         foreign(sig, info, uc);
         return;
     }
-    uint64_t start = stats ? ticks() : 0;
+    if (stats == 0) {
+        on_trap(info, uc);
+        return;
+    }
+    uint64_t start = ticks();
+    long dirfd;
+    const char* path = sampled_path(info->syscall, uc->mcontext.regs, &dirfd); /* before x[0] is the result */
+    int slot = stack_slot();
+    walked[slot] = 0;
     on_trap(info, uc);
-    if (stats) count(info, stats->emulated, start);
+    count(info, stats->emulated, start);
+    if (path) sample_path(info->syscall, path, dirfd, ticks() - start, walked[slot]);
 }
 
 /* The handler needs tens of KB, more than the signal stacks guests set up
@@ -2085,9 +2168,6 @@ static __attribute__((noinline)) void on_sigsys(int sig, struct ksiginfo* info, 
  * by a thread id. The stack is also the thread's sigaltstack meanwhile: a
  * nested signal (a trapped syscall in a guest SIGSYS handler) must go below
  * it, not at the top of the guest's sigaltstack, where the outer frame lives. */
-#define STACKS 32
-#define STACK_SIZE (128 * 1024)
-static char* stacks;
 static int stack_owner[STACKS];
 
 struct kstack {
