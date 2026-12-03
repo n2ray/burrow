@@ -70,10 +70,21 @@ struct sock_filter {
 
 long install_filter(void) {
     uint64_t gadget = (uint64_t) burrow_gadget;
-    struct sock_filter f[10 + N_TRAPPED + 82];
+    /* Stage 1: arch and nr only. An nr the rest of the filter never looks at is ALLOWed here,
+     * which the kernel (5.11+) caches per nr: reading the IP or an argument makes an nr
+     * uncacheable, and every syscall would run the whole filter. Stage 2 is for the others. */
+    static const uint16_t conditional[] = {NR_ioctl, NR_ppoll, NR_epoll_pwait, NR_epoll_pwait2, NR_pselect6,
+                                           NR_lseek, NR_getsockopt, NR_socket, NR_prctl, NR_clone};
+    enum { N_COND = sizeof(conditional) / sizeof(*conditional), N_WATCHED = N_COND + N_TRAPPED };
+    _Static_assert(N_WATCHED < 255, "jt is 8 bit");
+    struct sock_filter f[12 + N_WATCHED + N_TRAPPED + 82];
     int i = 0;
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 4}; /* arch */
     f[i++] = (struct sock_filter){JEQ, 1, 0, AUDIT_ARCH_AARCH64};
+    f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
+    f[i++] = (struct sock_filter){LD_ABS, 0, 0, 0}; /* nr */
+    for (unsigned t = 0; t < N_WATCHED; t++)
+        f[i++] = (struct sock_filter){JEQ, (uint8_t) (N_WATCHED - t), 0, t < N_COND ? conditional[t] : trapped[t - N_COND]};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 12}; /* instruction pointer, high half */
     f[i++] = (struct sock_filter){JEQ, 0, 4, (uint32_t) (gadget >> 32)};
