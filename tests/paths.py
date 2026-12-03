@@ -82,6 +82,34 @@ ok(os.readlink("/proc/self/cwd") == d + "/sub", "/proc/self/cwd")
 ok(open("../f").read() == "data", "relative path from the cwd")
 os.chdir(d)
 
+# Resolving through symlinks: the walk's shortcuts (a symlink-free directory, a relative target's "..")
+os.makedirs(d + "/deep/a/b")
+os.symlink("../../../f", d + "/deep/a/b/up2")  # three .., out of directories with no symlink
+os.symlink("../b/../../a/b/up2", d + "/deep/a/b/mix")  # .. after a name: not stripped
+os.symlink("../..", d + "/deep/a/b/top")  # only ..s: a directory
+os.symlink("../../../../../../../etc/os-release", d + "/deep/a/b/over")  # past the root
+os.symlink(d + "/deep/a/b", d + "/deepl")
+ok(open(d + "/deepl/up2").read() == "data" and open(d + "/deep/a/b/mix").read() == "data", "relative symlink: ..s")
+ok(os.stat(d + "/deepl/top").st_ino == os.stat(d + "/deep").st_ino, "symlink to ../..: the directory")
+ok(os.stat(d + "/deepl/top/").st_ino == os.stat(d + "/deep").st_ino, "symlink to ../.. with a slash")
+ok(os.stat(d + "/deepl/over").st_ino == os.stat("/etc/os-release").st_ino, "relative symlink above the root")
+ok(error_of(lambda: os.stat(d + "/deepl/up2/")) == errno.ENOTDIR, "symlink to a file, ../ , slash: ENOTDIR")
+ok(error_of(lambda: os.stat(d + "/deepl/missing/x")) == errno.ENOENT, "missing directory behind a symlink: ENOENT")
+ok(error_of(lambda: os.stat(d + "/deepl/up2/x")) == errno.ENOTDIR, "file behind a symlink as a directory: ENOTDIR")
+ok(error_of(lambda: os.stat(d + "/deepl/up2/..")) == errno.ENOTDIR, "file behind a symlink, then ..: ENOTDIR")
+os.symlink("../../../new", d + "/deep/a/b/dangling")
+with open(d + "/deepl/dangling", "w") as out:
+    out.write("made")
+ok(open(d + "/new").read() == "made", "creating through a dangling relative symlink")
+os.symlink("chain2", d + "/chain1")
+os.symlink("chain3", d + "/chain2")
+os.symlink("f", d + "/chain3")
+ok(open(d + "/chain1").read() == "data", "a chain of relative symlinks")
+os.symlink("self", d + "/self")
+ok(error_of(lambda: os.stat(d + "/self")) == errno.ELOOP, "symlink to itself: ELOOP")
+ok(error_of(lambda: os.stat(d + "/deepl/self")) == errno.ENOENT, "same name, another directory: ENOENT")
+os.chdir(d)
+
 # /proc links
 ok(os.readlink("/proc/self/exe") == os.path.realpath(sys.executable), "/proc/self/exe is a guest path")
 ok(os.readlink("/proc/self/fd/%d" % fd) == d, "/proc/self/fd/N is a guest path")
@@ -121,7 +149,7 @@ ok(types["h"] == (False, True) and types["abs"] == (True, False), "link: a file 
 fd = os.open(d + "/h", os.O_RDONLY)
 ok(os.path.basename(os.readlink("/proc/self/fd/%d" % fd)) != "", "link: its descriptor's /proc link reads")
 os.close(fd)
-ok(sorted(n for n in os.listdir(d) if not n.startswith(".l2s.")) == sorted(["abs", "chain", "etc", "g", "h", "loop1", "loop2", "rel", "sub", "sublink"]), "listing")
+ok(sorted(n for n in os.listdir(d) if not n.startswith(".l2s.")) == sorted(["abs", "chain", "chain1", "chain2", "chain3", "deep", "deepl", "etc", "g", "h", "loop1", "loop2", "new", "rel", "self", "sub", "sublink"]), "listing")
 os.unlink(d + "/g")
 ok(open(d + "/h").read() == "n" and os.stat(d + "/h").st_nlink == 1, "unlink one link: the other stays")
 os.link(d + "/h", d + "/i")

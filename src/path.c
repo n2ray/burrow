@@ -455,6 +455,29 @@ static long probe(const char* guest, int follow, char* host, char* resolved) {
     return r == 0 || r == -ENOENT || r == -ENOTDIR || r == -EACCES ? r : -ELOOP;
 }
 
+/* When the plain absolute guest path @c (@n bytes) has a directory with no
+ * symlink on the way (one openat2 proves it), the walk can start there: @out
+ * (@m bytes) becomes that directory and @rest its last component, instead of a
+ * stat of every component before it. Nothing is changed when not. */
+static void skip_prefix(const char* c, long n, char* rest, long* rest_length, char* out, long* m, long* at) {
+    const struct bind* b = plain(c) ? binding_of(c, n) : 0;
+    if (!plain(c) || (b != 0 && !b->walked)) return;
+    long end = n;
+    while (end > 1 && c[end - 1] == '/') end--;
+    long slash = end - 1;
+    while (slash > 0 && c[slash] != '/') slash--;
+    if (slash == 0) return; /* the root's child: nothing before it */
+    char dir[PATH_MAX], host[PATH_MAX];
+    memcpy(dir, c, slash);
+    dir[slash] = 0;
+    if (host_of(dir, slash, host) < 0 || no_symlinks(host, 1, O_DIRECTORY) != 0) return;
+    memcpy(out, dir, slash + 1);
+    *m = slash;
+    *rest_length = n - slash - 1;
+    memmove(rest, c + slash + 1, *rest_length + 1);
+    *at = 0;
+}
+
 /* The slow path: resolves @path one component at a time. */
 static long walk(const char* path, int follow, char* host, char* out) {
     char rest[PATH_MAX], target[PATH_MAX];
@@ -465,6 +488,7 @@ static long walk(const char* path, int follow, char* host, char* out) {
     long n = 1, at = 0, links = 0;
     out[0] = '/';
     out[1] = 0;
+    skip_prefix(path, length_of(path), rest, &rest_length, out, &n, &at);
     for (;;) {
         while (rest[at] == '/') at++;
         if (rest[at] == 0) break;
@@ -500,17 +524,24 @@ static long walk(const char* path, int follow, char* host, char* out) {
         }
         if (last && !follow) break;
 
-        struct kstat st;
         long r = host_of(out, n, host);
         if (r < 0) return r;
-        r = sys(NR_newfstatat, AT_FDCWD, host, &st, AT_SYMLINK_NOFOLLOW);
-        if (r == -ENOENT && last) break; /* to be created */
-        if (r == -ENOENT && binds_below(out, n)) continue; /* on the way to a kept path (-k) this root has no directory for */
-        if (r < 0) return r;
-        if ((st.mode & S_IFMT) == S_IFLNK) {
-            if (++links > 40) return -ELOOP;
-            long t = sys(NR_readlinkat, AT_FDCWD, host, target, PATH_MAX - 1);
+        long t = -EINVAL; /* the target of a symlink, else EINVAL */
+        if (last) {
+            /* One call tells a symlink from the rest (and a missing file, to be created). */
+            t = sys(NR_readlinkat, AT_FDCWD, host, target, PATH_MAX - 1);
+            if (t == -ENOENT || t == -EINVAL) break;
+        } else {
+            struct kstat st;
+            r = sys(NR_newfstatat, AT_FDCWD, host, &st, AT_SYMLINK_NOFOLLOW);
+            if (r == -ENOENT && binds_below(out, n)) continue; /* on the way to a kept path (-k) this root has no directory for */
+            if (r < 0) return r;
+            if ((st.mode & S_IFMT) == S_IFLNK) t = sys(NR_readlinkat, AT_FDCWD, host, target, PATH_MAX - 1);
+            else if ((st.mode & S_IFMT) != S_IFDIR) return -ENOTDIR;
+        }
+        if (t != -EINVAL) {
             if (t < 0) return t;
+            if (++links > 40) return -ELOOP;
             target[t] = 0;
             long u = unhost(target, t);
             if (u == t && l2s_target(target)) {
@@ -526,21 +557,38 @@ static long walk(const char* path, int follow, char* host, char* out) {
             memcpy(rest, target, rest_length + 1);
             at = 0;
             n = target[0] == '/' ? 1 : previous;
+            if (rest[0] != '/') {
+                /* Leading ".."s of a relative target pop the directory it is in (out is no symlink: resolved). */
+                long a = 0, m = n;
+                int up = 0;
+                for (;;) {
+                    long s = a;
+                    while (rest[s] == '/') s++;
+                    int dots = rest[s] == '.' ? 1 + (rest[s + 1] == '.') : 0;
+                    if (dots == 0 || (rest[s + dots] != 0 && rest[s + dots] != '/')) break;
+                    if (dots == 2) {
+                        up = 1;
+                        while (m > 1 && out[m - 1] != '/') m--;
+                        if (m > 1) m--;
+                    }
+                    a = s + dots;
+                }
+                if (up && !only_slashes(rest + a)) n = m, at = a;
+            }
             out[n] = 0;
             /* What is left most often has no symlink (/lib -> usr/lib): try it whole. */
             long w = rest[0] == '/' ? 0 : n;
             memcpy(target, out, w);
             if (w > 1) target[w++] = '/';
-            if (w + rest_length < PATH_MAX) {
-                memcpy(target + w, rest, rest_length + 1);
+            if (w + rest_length - at < PATH_MAX) {
+                memcpy(target + w, rest + at, rest_length - at + 1);
                 tidy(target);
                 long whole = probe(target, follow, host, out);
                 if (whole != -ELOOP) return whole;
+                skip_prefix(target, length_of(target), rest, &rest_length, out, &n, &at);
             }
             continue;
         }
-        if (!last && (st.mode & S_IFMT) != S_IFDIR) return -ENOTDIR;
-        if (last) break;
     }
     long h = host_of(out, n, host);
     if (h < 0) return h;
