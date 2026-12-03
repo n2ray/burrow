@@ -312,6 +312,10 @@ long l2s_link(const char* old, const char* new) {
         if ((r = sys(NR_renameat, AT_FDCWD, final, AT_FDCWD, next)) < 0) return r;
         sys(NR_unlinkat, AT_FDCWD, intermediate, 0, 0);
         if ((r = sys(NR_symlinkat, next, AT_FDCWD, intermediate, 0)) < 0) return r;
+    } else if ((st.mode & S_IFMT) == S_IFLNK) {
+        /* A link to a symlink is a symlink with its target: moved into the store, a relative one would break. */
+        if (read_link(old, next) < 0) return -EIO;
+        return sys(NR_symlinkat, next, AT_FDCWD, new, 0);
     } else {
         char store[PATH_MAX], ino[24];
         long n = store_of(old, store);

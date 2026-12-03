@@ -176,6 +176,16 @@ ok(sorted(os.listdir(d + "/src")) == sorted(map(str, range(50))) and os.stat(d +
 shutil.rmtree(d + "/src")
 ok(open(d + "/dst/7").read() == "7" and os.stat(d + "/dst/7").st_nlink == 2, "removing a directory of links")
 ok(".l2s" not in os.listdir("/"), "the store is not listed")
+# A hard link of a relative symlink is a second symlink: neither may resolve from the store.
+os.mkdir(d + "/sl")
+os.mkdir(d + "/sl/sub")
+open(d + "/sl/sub/t", "w").write("tgt")
+os.symlink("sub/t", d + "/sl/rl")
+os.link(d + "/sl/rl", d + "/sl/rl2")
+ok(open(d + "/sl/rl").read() == "tgt" and open(d + "/sl/rl2").read() == "tgt", "link of a relative symlink: both resolve")
+ok(os.readlink(d + "/sl/rl2") == "sub/t", "link of a relative symlink: same target")
+os.system("cp -al %s/sl %s/sl-copy" % (d, d))
+ok(open(d + "/sl-copy/rl").read() == "tgt" and open(d + "/sl-copy/rl2").read() == "tgt", "cp -al keeps a relative symlink working")
 
 # Many threads trapping at once
 errors = []
