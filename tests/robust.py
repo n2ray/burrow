@@ -72,4 +72,55 @@ os.read(ready[0], 1)
 os.kill(pid, signal.SIGKILL)
 os.waitpid(pid, 0)
 check("SIGKILL", 64)
+
+# glibc's own robust, process-shared mutexes: a forked owner is SIGKILLed while it holds one, and a
+# forked waiter gets EOWNERDEAD. The owner is reaped only afterwards: recovery must not wait for that.
+EOWNERDEAD, MUTEX = 130, 512
+
+
+def mutex_at(offset):
+    attr = ctypes.create_string_buffer(64)
+    libc.pthread_mutexattr_init(attr)
+    libc.pthread_mutexattr_setpshared(attr, 1)
+    libc.pthread_mutexattr_setrobust(attr, 1)
+    libc.pthread_mutex_init(ctypes.c_void_p(base + offset), attr)
+    return ctypes.c_void_p(base + offset)
+
+
+def owner_dies(name, cycles):
+    global fails
+    mutex = mutex_at(MUTEX)
+    owner = os.fork()
+    if owner == 0:
+        for _ in range(cycles):
+            libc.pthread_mutex_lock(mutex)
+            libc.pthread_mutex_unlock(mutex)
+        libc.pthread_mutex_lock(mutex)
+        os.write(ready[1], b"x")
+        time.sleep(60)
+        os._exit(0)
+    waiter = os.fork()
+    if waiter == 0:
+        signal.alarm(10)
+        for i in range(cycles + 1):  # contended while the owner cycles, then blocked on the dead owner
+            if i == cycles:
+                os.read(gate[0], 1)
+            r = libc.pthread_mutex_lock(mutex)
+            if r == EOWNERDEAD:
+                libc.pthread_mutex_consistent(mutex)
+            libc.pthread_mutex_unlock(mutex)
+            if r:
+                os._exit(0 if r == EOWNERDEAD else 1)
+        os._exit(1)
+    os.read(ready[0], 1)
+    os.kill(owner, signal.SIGKILL)
+    os.write(gate[1], b"x")
+    good = os.waitpid(waiter, 0)[1] == 0
+    os.waitpid(owner, 0)
+    print(("ok   " if good else "FAIL ") + "waiter gets EOWNERDEAD after owner SIGKILL (%s)" % name)
+    fails += not good
+
+
+owner_dies("pthread mutex", 0)
+owner_dies("after 20000 contended lock/unlock cycles", 20000)
 sys.exit(1 if fails else 0)

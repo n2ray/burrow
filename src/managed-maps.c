@@ -1,6 +1,7 @@
 /* Experimental guest-side lifetime ledger. An fd number can be recycled;
  * a separate PROT_NONE mapping pins the sealed backing after fd close.
- * In robust mode the independent supervisor retains its own object references. */
+ * In robust mode the independent supervisor retains its own object references,
+ * and what it needs once a guest is gone is published in the shared gate page. */
 #include "burrow.h"
 
 #define SHARED 1
@@ -20,6 +21,7 @@ static unsigned long granule;
 
 static int attach_gate(void);
 static int gate_ready;
+static void unpublish(uintptr_t base);
 void managed_page_size(unsigned long size) {
     granule=size;
     if (cfg.robust) gate_ready=attach_gate();
@@ -39,7 +41,7 @@ static void invalidate(uintptr_t start,size_t size) {
         if (!v->generation) continue;
         int pin_hit=overlaps(start,size,v->pin,v->size);
         if (!pin_hit && !overlaps(start,size,v->base,v->size)) continue;
-
+        unpublish(v->base);
         v->generation=0;
     }
 }
@@ -88,14 +90,29 @@ void managed_pool_guest(void) {
     while (pool_count) sys(NR_close,pool[--pool_count].fd,0,0,0);
 }
 
-/* Dedicated page in Burrow's fixed image; cannot collide with normal app mappings. */
-static unsigned gate_page[65536/sizeof(unsigned)] __attribute__((aligned(65536)));
+/* Dedicated page in Burrow's fixed image; cannot collide with normal app mappings.
+ * Shared by every guest and the supervisor: what recovery needs once a guest's
+ * memory is gone. A record is free while its pid is 0, being written while ~0.
+ * An image is a guest process between execs. */
+struct published_thread { uint32_t pid, tid; uint64_t image, head; int64_t offset; };
+struct published_view { uint32_t pid, pad; uint64_t image, base, size, inode; };
+#define PUBLISHED_THREADS 768
+#define PUBLISHED_VIEWS 960
+struct gate {
+    unsigned wake, pad; /* the supervisor sleeps on it */
+    uint64_t images;
+    struct published_thread threads[PUBLISHED_THREADS];
+    struct published_view views[PUBLISHED_VIEWS];
+};
+static union { struct gate g; unsigned char bytes[65536]; } gate_page __attribute__((aligned(65536)));
+_Static_assert(sizeof(struct gate)<=sizeof gate_page, "gate page");
+#define gate gate_page.g
 static int attach_gate(void) {
     struct kstat st;
     if (!cfg.robust_gate_ino || sys(NR_fstat,GATE_FD,&st,0,0)<0 ||
         st.ino!=cfg.robust_gate_ino || st.size!=sizeof gate_page) return 0;
-    return sys6(NR_mmap,(long)gate_page,sizeof gate_page,PROT_READ|PROT_WRITE,
-                SHARED|MAP_FIXED,GATE_FD,0)==(long)gate_page;
+    return sys6(NR_mmap,(long)&gate_page,sizeof gate_page,PROT_READ|PROT_WRITE,
+                SHARED|MAP_FIXED,GATE_FD,0)==(long)&gate_page;
 }
 
 static int gate_init(void) {
@@ -119,23 +136,80 @@ static int gate_init(void) {
     return gate_ready;
 }
 
-/* Reader tokens guard VMA changes. A task killed while holding a token
- * conservatively disables recovery for this session, not ordinary mappings.
- * Writers never wait; readers retry only while a live cleanup is in progress. */
-#define GATE_WRITER (1U<<31)
-static int lock_gate(int writer) {
-    if (!gate_ready) return 0;
-    unsigned state=__atomic_load_n(gate_page,__ATOMIC_ACQUIRE);
-    for (;;) {
-        if (writer ? state!=0 : state>=GATE_WRITER-1) return 0;
-        unsigned updated=writer?GATE_WRITER:state+1;
-        if (__atomic_compare_exchange_n(gate_page,&state,updated,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return 1;
+/* This image's id, read by the supervisor at the same address in a guest: a
+ * thread is dead once that read fails or finds another image (exec). fork keeps
+ * it; records are keyed by pid as well, and a child publishes its own. */
+static uint64_t image;
+static uint32_t published; /* the pid this image's records are published as */
+
+void managed_poke(void) { __atomic_add_fetch(&gate.wake,1,__ATOMIC_RELEASE); }
+static void wake_supervisor(void) {
+    managed_poke();
+    sys(98 /* futex */,&gate.wake,1 /* WAKE */,1,0);
+}
+
+static void publish_view(uint32_t pid,const struct view *v) {
+    for (unsigned i=0;i<PUBLISHED_VIEWS;i++) {
+        struct published_view *p=&gate.views[i];
+        uint32_t expected=0;
+        if (!__atomic_compare_exchange_n(&p->pid,&expected,~0u,0,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) continue;
+        p->image=image; p->base=v->base; p->size=v->size; p->inode=v->inode;
+        __atomic_store_n(&p->pid,pid,__ATOMIC_RELEASE);
+        return;
     }
 }
 
-static void unlock_gate(int writer) {
-    if (writer) __atomic_store_n(gate_page,0,__ATOMIC_RELEASE);
-    else __atomic_fetch_sub(gate_page,1,__ATOMIC_RELEASE);
+/* @base 0: all of this image's views (tracking abandoned). */
+static void unpublish(uintptr_t base) {
+    if (!gate_ready || !published || published!=(uint32_t)sys(NR_getpid,0,0,0,0)) return;
+    for (unsigned i=0;i<PUBLISHED_VIEWS;i++) {
+        struct published_view *p=&gate.views[i];
+        if (__atomic_load_n(&p->pid,__ATOMIC_ACQUIRE)==published && p->image==image && (!base || p->base==base))
+            __atomic_store_n(&p->pid,0,__ATOMIC_RELEASE);
+    }
+}
+
+static void abandon(void) {
+    __atomic_store_n(&uncertain,1,__ATOMIC_RELEASE);
+    unpublish(0);
+}
+
+void managed_publish_thread(long pid,long tid,uintptr_t head) {
+    int64_t offset;
+    if (!robust_read(tid,head+sizeof(uintptr_t),&offset,sizeof offset)) return;
+    for (unsigned i=0;i<PUBLISHED_THREADS;i++) {
+        struct published_thread *t=&gate.threads[i];
+        if (__atomic_load_n(&t->pid,__ATOMIC_ACQUIRE)==(uint32_t)pid && t->tid==(uint32_t)tid && t->image==image) {
+            t->head=head; t->offset=offset; /* this thread again, alive: the supervisor leaves it alone */
+            return;
+        }
+    }
+    for (unsigned i=0;i<PUBLISHED_THREADS;i++) {
+        struct published_thread *t=&gate.threads[i];
+        uint32_t expected=0;
+        if (!__atomic_compare_exchange_n(&t->pid,&expected,~0u,0,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) continue;
+        t->tid=(uint32_t)tid; t->image=image; t->head=head; t->offset=offset;
+        __atomic_store_n(&t->pid,(uint32_t)pid,__ATOMIC_RELEASE);
+        return;
+    }
+}
+
+/* Once per process image with views (a fork child too): its views, and the
+ * threads that registered before it had any. */
+static void publish_process(uint32_t pid) {
+    if (!image) image=__atomic_add_fetch(&gate.images,1,__ATOMIC_RELAXED);
+    published=pid;
+    for (unsigned i=0;i<allocated;i++) if (views[i].generation) publish_view(pid,&views[i]);
+    robust_publish(pid);
+    wake_supervisor();
+}
+
+/* set_robust_list() of @tid, in a process that may share robust futexes. */
+void managed_thread(long tid,uintptr_t head) {
+    if (!gate_ready || !__atomic_load_n(&allocated,__ATOMIC_ACQUIRE) || __atomic_load_n(&uncertain,__ATOMIC_ACQUIRE)) return;
+    uint32_t pid=(uint32_t)sys(NR_getpid,0,0,0,0);
+    if (published!=pid) publish_process(pid);
+    else managed_publish_thread(pid,tid,head);
 }
 
 int managed_pool_init(void) {
@@ -194,7 +268,10 @@ static long create_view(const uint64_t *a) {
             if (result<0) sys(NR_munmap,pin,size,0,0);
             else {
                 views[slot]=(struct view){result,pin,size,st.dev,st.ino,++next_generation};
-                allocated++;
+                __atomic_store_n(&allocated,allocated+1,__ATOMIC_RELEASE);
+                uint32_t pid=cfg.robust && gate_ready ? (uint32_t)sys(NR_getpid,0,0,0,0) : 0;
+                if (pid && published!=pid) publish_process(pid);
+                else if (pid) publish_view(pid,&views[slot]), wake_supervisor();
             }
         }
     }
@@ -203,13 +280,7 @@ static long create_view(const uint64_t *a) {
 }
 
 int managed_forget_all(void) {
-    if (!cfg.robust || !gate_ready) {
-        __atomic_store_n(&uncertain,1,__ATOMIC_RELEASE);
-        return 1;
-    }
-    if (!lock_gate(0)) return 0;
-    __atomic_store_n(&uncertain,1,__ATOMIC_RELEASE);
-    unlock_gate(0);
+    abandon();
     return 1;
 }
 
@@ -218,7 +289,7 @@ static long managed_call_locked(long nr,const uint64_t *a) {
      * A collision abandons tracking until exec. Pins are bounded. */
     if (__atomic_load_n(&uncertain,__ATOMIC_ACQUIRE)) return ordinary(nr,a);
     if (__atomic_exchange_n(&busy,1,__ATOMIC_ACQUIRE)) {
-        __atomic_store_n(&uncertain,1,__ATOMIC_RELEASE);
+        abandon();
         return ordinary(nr,a);
     }
     int eligible=nr==NR_mmap && !a[0] && a[2]==(PROT_READ|PROT_WRITE) &&
@@ -226,26 +297,126 @@ static long managed_call_locked(long nr,const uint64_t *a) {
     if (nr==NR_munmap || nr==216 /* mremap */ || nr==233 /* madvise */ || nr==NR_mprotect) invalidate(a[0],a[1]);
     if (nr==216 && (a[3]&REMAP_FIXED)) invalidate(a[4],a[2]);
     if (nr==NR_mmap && (a[3]&MAP_FIXED)) invalidate(a[0],a[1]);
-    if (nr==216 && !a[1]) __atomic_store_n(&uncertain,1,__ATOMIC_RELEASE); /* alias of an unknown-length region */
+    if (nr==216 && !a[1]) abandon(); /* alias of an unknown-length region */
     long r=eligible ? create_view(a) : ordinary(nr,a);
     __atomic_store_n(&busy,0,__ATOMIC_RELEASE);
     return r;
 }
 
 long managed_vm_call(long nr,const uint64_t *a) {
-    if (!cfg.robust) return managed_call_locked(nr,a);
-    if (!gate_ready) {
+    if (cfg.robust && !gate_ready) {
         __atomic_store_n(&uncertain,1,__ATOMIC_RELEASE);
         return ordinary(nr,a);
     }
-    if (!lock_gate(0)) return -11 /* EAGAIN */;
-    long result=managed_call_locked(nr,a);
-    unlock_gate(0);
-    return result;
+    return managed_call_locked(nr,a);
 }
 
-/* Verify the guest address against the kernel's VMA metadata, independently
- * of the in-guest ledger. Match the file offset as well as dev/inode. */
+/* -- Supervisor: no ptrace. It polls the published threads and recovers a dead
+ * one's robust futexes from the views it holds itself, as the kernel would at
+ * exit: the lock words and list nodes of shared mutexes outlive their owner. */
+static long pool_fd(uint64_t inode) {
+    for (unsigned i=0;i<pool_count;i++) if (pool[i].inode==inode) return pool[i].fd;
+    return -1;
+}
+
+/* EPERM (made undumpable): cannot tell, so alive until the process is gone. */
+static int alive(uint32_t tid,uint64_t id) {
+    uint64_t seen;
+    struct { uintptr_t address; size_t length; } here={(uintptr_t)&seen,8}, there={(uintptr_t)&image,8};
+    long r=sys6(NR_process_vm_readv,tid,(long)&here,1,(long)&there,1,0);
+    return r==8 ? seen==id : r==-EPERM;
+}
+
+/* The pointer at guest @address of @t's process, if it lies in one of its views. */
+static int guest_pointer(const struct published_thread *t,uintptr_t address,uintptr_t *value) {
+    for (unsigned i=0;i<PUBLISHED_VIEWS;i++) {
+        struct published_view *v=&gate.views[i];
+        if (__atomic_load_n(&v->pid,__ATOMIC_ACQUIRE)!=t->pid || v->image!=t->image ||
+            address<v->base || v->size<8 || address-v->base>v->size-8) continue;
+        long fd=pool_fd(v->inode);
+        return fd>=0 && sys6(NR_pread64,fd,(long)value,8,(long)(address-v->base),0,0)==8;
+    }
+    return 0;
+}
+
+/* Whether @node is on @t's robust list: its chain of shared nodes leads to the
+ * registered head (in private memory, never read). A word that merely holds
+ * the dead tid does not, nor does a node past a private one: missed. */
+static int listed(const struct published_thread *t,uintptr_t node) {
+    for (unsigned n=0;n<2048;n++) {
+        uintptr_t next;
+        if (!guest_pointer(t,node,&next)) return 0;
+        next&=~(uintptr_t)1;
+        if (next==t->head) return 1;
+        if (!next || next==node) return 0;
+        node=next;
+    }
+    return 0;
+}
+
+/* ponytail: scans each view of the process (up to 1 MiB) per dead thread. */
+static void recover(const struct published_thread *t) {
+    for (unsigned i=0;i<PUBLISHED_VIEWS;i++) {
+        struct published_view v=gate.views[i];
+        if (__atomic_load_n(&gate.views[i].pid,__ATOMIC_ACQUIRE)!=t->pid || v.image!=t->image ||
+            v.size>MAX_LENGTH) continue;
+        long fd=pool_fd(v.inode);
+        long alias=fd<0 ? -1 : sys6(NR_mmap,0,v.size,PROT_READ|PROT_WRITE,SHARED,fd,0);
+        if (alias<0) continue;
+        uint32_t *word=(uint32_t *)alias;
+        for (size_t n=0;n<v.size/4;n++) {
+            uint32_t before=__atomic_load_n(&word[n],__ATOMIC_ACQUIRE);
+            if ((before&0x3fffffffU)!=t->tid || !listed(t,v.base+n*4-t->offset)) continue;
+            while ((before&0x3fffffffU)==t->tid) {
+                uint32_t after=(before&0x80000000U)|0x40000000U; /* FUTEX_WAITERS kept, FUTEX_OWNER_DIED */
+                if (__atomic_compare_exchange_n(&word[n],&before,after,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+                    if (after&0x80000000U) sys(98 /* futex */,&word[n],1 /* WAKE */,1,0);
+                    break;
+                }
+            }
+        }
+        sys(NR_munmap,alias,v.size,0,0);
+    }
+}
+
+/* One round; whether anything is published (then it is called again soon). */
+int managed_supervise(void) {
+    int watching=0;
+    for (unsigned i=0;i<PUBLISHED_THREADS;i++) {
+        struct published_thread *t=&gate.threads[i];
+        uint32_t pid=__atomic_load_n(&t->pid,__ATOMIC_ACQUIRE);
+        if (!pid) continue;
+        watching=1;
+        if (pid==~0u) continue;
+        struct published_thread copy=*t;
+        copy.pid=pid;
+        if (alive(copy.tid,copy.image)) continue;
+        recover(&copy);
+        __atomic_store_n(&t->pid,0,__ATOMIC_RELEASE);
+    }
+    /* A view goes with its image, once no thread of it is left to recover. */
+    for (unsigned i=0;i<PUBLISHED_VIEWS;i++) {
+        struct published_view *v=&gate.views[i];
+        uint32_t pid=__atomic_load_n(&v->pid,__ATOMIC_ACQUIRE);
+        if (!pid) continue;
+        watching=1;
+        if (pid==~0u || alive(pid,v->image)) continue;
+        unsigned n=0;
+        while (n<PUBLISHED_THREADS && !(__atomic_load_n(&gate.threads[n].pid,__ATOMIC_ACQUIRE)==pid &&
+               gate.threads[n].image==v->image)) n++;
+        if (n==PUBLISHED_THREADS) __atomic_store_n(&v->pid,0,__ATOMIC_RELEASE);
+    }
+    return watching;
+}
+
+unsigned managed_wakes(void) { return __atomic_load_n(&gate.wake,__ATOMIC_ACQUIRE); }
+
+/* Until a guest publishes, a signal arrives (its handler pokes), or the next round. */
+void managed_wait(unsigned seen,int watching) {
+    struct { long seconds, nanoseconds; } round={0,20*1000*1000};
+    sys(98 /* futex */,&gate.wake,0 /* WAIT */,seen,watching ? (long)&round : 0);
+}
+
 static unsigned long parse_hex(const char **text) {
     unsigned long value=0;
     for (;;) {
@@ -257,91 +428,6 @@ static unsigned long parse_hex(const char **text) {
         ++*text;
     }
     return value;
-}
-
-static int vma_matches(const char *line, const struct view *v,uintptr_t word) {
-    uintptr_t start=parse_hex(&line);
-    if (*line++!='-') return 0;
-    uintptr_t end=parse_hex(&line);
-    if (start!=v->base || end-start!=v->size || word<start || word-start>v->size-4) return 0;
-    if (!starts_with(line," rw-s ")) return 0;
-    line+=6;
-    if (parse_hex(&line)!=0 || *line++!=' ') return 0;
-    unsigned long major=parse_hex(&line);
-    if (*line++!=':') return 0;
-    unsigned long minor=parse_hex(&line);
-    while (*line==' ') line++;
-    uint64_t dev=((major&0xfff)<<8)|(minor&0xff)|((minor&~0xffUL)<<12)|((major&~0xfffUL)<<32);
-    return dev==v->device && parse_unsigned(&line)==v->inode;
-}
-
-static int mapped_at_exit(long tid,const struct view *v,uintptr_t word) {
-    char path[40]="/proc/";
-    char *end=format_unsigned(path+6,tid);
-    memcpy(end,"/maps",6);
-    long fd=sys(NR_openat,AT_FDCWD,path,O_RDONLY|O_CLOEXEC,0);
-    if (fd<0) return 0;
-    char chunk[2048], line[192];
-    size_t used=0;
-    int match=0;
-    long size;
-    while (!match && (size=sys(NR_read,fd,chunk,sizeof(chunk),0))>0) {
-        for (long i=0;i<size;i++) {
-            if (chunk[i]=='\n') {
-                line[used]=0;
-                if (vma_matches(line,v,word)) { match=1; break; }
-                used=0;
-            } else if (used<sizeof(line)-1) line[used++]=chunk[i];
-        }
-    }
-    sys(NR_close,fd,0,0,0);
-    return match;
-}
-
-static int stable(long tid) {
-    unsigned changing=1, abandoned=1;
-    return robust_read(tid,(uintptr_t)&busy,&changing,sizeof changing) && !changing &&
-           robust_read(tid,(uintptr_t)&uncertain,&abandoned,sizeof abandoned) && !abandoned;
-}
-
-static void mark_owner(long tid,uintptr_t node,uintptr_t word) {
-    if (tid<=0 || tid>0x3fffffff || (word&3) || !stable(tid)) return;
-    struct view saved[MAX_VIEWS];
-    if (!robust_read(tid,(uintptr_t)views,saved,sizeof saved)) return;
-    for (unsigned n=0;n<MAX_VIEWS;n++) {
-        struct view *v=&saved[n];
-        if (!v->generation || v->size<8 || v->size>MAX_LENGTH ||
-            word<v->base || word-v->base>v->size-4 ||
-            node<v->base || node-v->base>v->size-sizeof(uintptr_t)) continue;
-        for (unsigned i=0;i<pool_count;i++) {
-            if (pool[i].device!=v->device || pool[i].inode!=v->inode) continue;
-            if (!mapped_at_exit(tid,v,word)) return;
-            long alias=sys6(NR_mmap,0,v->size,PROT_READ|PROT_WRITE,SHARED,pool[i].fd,0);
-            if (alias<0) return;
-            struct view current;
-            if (robust_read(tid,(uintptr_t)&views[n],&current,sizeof current) &&
-                !memcmp(v,&current,sizeof current) && stable(tid)) {
-                uint32_t *lock=(uint32_t *)(alias+(word-v->base));
-                uint32_t before=__atomic_load_n(lock,__ATOMIC_ACQUIRE);
-                while ((before&0x7fffffffU)==(uint32_t)tid) {
-                    uint32_t after=(before&0x80000000U)|0x40000000U;
-                    if (__atomic_compare_exchange_n(lock,&before,after,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
-                        if (after&0x80000000U) sys(98 /* futex */,lock,1 /* WAKE */,1,0);
-                        break;
-                    }
-                }
-            }
-            sys(NR_munmap,alias,v->size,0,0);
-            return;
-        }
-    }
-}
-
-
-void managed_owner_died(long tid,uintptr_t node,uintptr_t word) {
-    if (!lock_gate(1)) return;
-    mark_owner(tid,node,word);
-    unlock_gate(1);
 }
 
 /* Whether every mapping in [start, end) is private (not one is missing or
