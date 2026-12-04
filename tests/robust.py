@@ -29,6 +29,22 @@ print(("ok   " if got.value == ctypes.addressof(probe) else "FAIL ") + "get_robu
 m = mmap.mmap(-1, mmap.PAGESIZE)
 base = ctypes.addressof(ctypes.c_char.from_buffer(m))
 fails = int(got.value != ctypes.addressof(probe))
+
+# A guest tracer must not attach: it stops at our SIGSYS, and breakpad's dumper detaches with
+# signal 0, losing the syscall and leaving ATTACH's SIGSTOP to freeze Steam with no tracer.
+child = os.fork()
+if child == 0:
+    time.sleep(5)
+    os._exit(0)
+r = libc.syscall(117, 16, child, 0, 0)  # PTRACE_ATTACH
+e = ctypes.get_errno()
+if r == 0:
+    libc.syscall(117, 17, child, 0, 0)  # PTRACE_DETACH
+os.kill(child, signal.SIGKILL)
+os.waitpid(child, 0)
+good = r == -1 and e == 1
+print(("ok   " if good else "FAIL ") + "ptrace attach refused (r=%d errno=%d)" % (r, e))
+fails += not good
 heads = []
 
 
