@@ -511,6 +511,32 @@ static long sem_get(long key, long count, long flags) {
     return r;
 }
 
+/* The sets semop() has mapped stay mapped (a few pages): no open, mmap, munmap per call. A removed
+ * one is skipped (mapped afresh: its id may name a new set). Slots are claimed, never freed, so
+ * threads need no lock; when all are taken, calls map and unmap as before. */
+#define SEM_CACHE 16
+static struct { uint32_t state; long id; struct ipc_head* head; } sem_cache[SEM_CACHE]; /* state: 0 free, 1 filling, 2 set */
+
+static struct ipc_head* sem_cached(long id) {
+    for (int i = 0; i < SEM_CACHE; i++)
+        if (__atomic_load_n(&sem_cache[i].state, __ATOMIC_ACQUIRE) == 2 && sem_cache[i].id == id &&
+            !__atomic_load_n(&sem_cache[i].head->removed, __ATOMIC_RELAXED))
+            return sem_cache[i].head;
+    return 0;
+}
+
+/* Keeps the mapping @h of @id if a slot is free. */
+static int sem_keep(long id, struct ipc_head* h) {
+    for (int i = 0; i < SEM_CACHE; i++) {
+        uint32_t free = 0;
+        if (!__atomic_compare_exchange_n(&sem_cache[i].state, &free, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) continue;
+        sem_cache[i].id = id, sem_cache[i].head = h;
+        __atomic_store_n(&sem_cache[i].state, 2, __ATOMIC_RELEASE);
+        return 1;
+    }
+    return 0;
+}
+
 /* semop(), semtimedop(): the @n operations all at once, or none.
  * shortcut: SEM_UNDO is not kept, so a process killed holding a semaphore
  * leaves it taken; keep undo lists per process if a program needs them. */
@@ -526,8 +552,13 @@ static long sem_op(long id, const struct sembuf* guest_ops, long n, const struct
         long r = deadline_of(timeout, &deadline);
         if (r < 0) return r;
     }
-    long a = ipc_map("s", id, MAGIC_SEM);
-    if (failed(a)) return a;
+    int kept = 1;
+    long a = (long) sem_cached(id);
+    if (a == 0) {
+        a = ipc_map("s", id, MAGIC_SEM);
+        if (failed(a)) return a;
+        kept = sem_keep(id, (struct ipc_head*) a);
+    }
     struct sem_set* s = (struct sem_set*) a;
     long r = 0;
     for (long i = 0; i < n; i++)
@@ -571,7 +602,7 @@ static long sem_op(long id, const struct sembuf* guest_ops, long n, const struct
         (*waiting)--;
     }
     ipc_unlock(&s->head);
-    ipc_unmap(&s->head);
+    if (!kept) ipc_unmap(&s->head);
     return r;
 }
 
