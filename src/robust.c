@@ -1,6 +1,7 @@
 /* A guest's registered robust-list addresses live in its own address space.
- * fork copies the table, exec clears it. The supervisor inspects the exiting
- * thread only at the kernel's exit stop, before joiners and waiters proceed. */
+ * fork copies the table, exec clears it. In a process with shared views they
+ * are also published to the supervisor (managed-maps.c), which recovers them
+ * after the thread is gone. */
 #include "burrow.h"
 
 struct list_head {
@@ -14,7 +15,6 @@ struct registration {
     uintptr_t head;
 };
 #define REGISTRATIONS 256
-#define ROBUST_LIST_LIMIT 2048
 static struct registration registered[REGISTRATIONS];
 
 int robust_read(long tid, uintptr_t remote, void *local, size_t bytes) {
@@ -70,6 +70,7 @@ long robust_registration(long nr,const uint64_t *args) {
                 if (set) {
                     __atomic_store_n(&slot->head,args[0],__ATOMIC_RELAXED);
                     __atomic_store_n(&slot->cookie,cookie,__ATOMIC_RELEASE);
+                    managed_thread(tid,args[0]);
                     return 0;
                 }
                 uintptr_t value=__atomic_load_n(&slot->cookie,__ATOMIC_ACQUIRE)==cookie ?
@@ -83,6 +84,7 @@ long robust_registration(long nr,const uint64_t *args) {
                 slot->cookie=cookie;
                 slot->head=args[0];
                 __atomic_store_n(&slot->tid,tid,__ATOMIC_RELEASE);
+                managed_thread(tid,args[0]);
                 return 0;
             }
         }
@@ -91,38 +93,11 @@ long robust_registration(long nr,const uint64_t *args) {
     return -ENOMEM;
 }
 
-static void recover_node(long tid, uintptr_t node, intptr_t offset) {
-    if (!node || (node&1)) return; /* priority-inheritance futex */
-    uintptr_t word;
-    if (offset>=0) {
-        if (__builtin_add_overflow(node,(uintptr_t)offset,&word)) return;
-    } else {
-        if (__builtin_sub_overflow(node,(uintptr_t)0-(uintptr_t)offset,&word)) return;
+/* The live threads of process @pid that registered: fork copied the others. */
+void robust_publish(long pid) {
+    for (unsigned n=0;n<REGISTRATIONS;n++) {
+        long tid=__atomic_load_n(&registered[n].tid,__ATOMIC_ACQUIRE);
+        uintptr_t head=__atomic_load_n(&registered[n].head,__ATOMIC_ACQUIRE);
+        if (tid>0 && head && sys(NR_tgkill,pid,tid,0,0)==0) managed_publish_thread(pid,tid,head);
     }
-    if (!(word&3)) managed_owner_died(tid,node,word);
-}
-
-void robust_supervisor_exit(long tid) {
-    uint64_t cookie;
-    if (read_task_cookie(tid,&cookie)<0 || !cookie) return;
-    struct registration snapshot[REGISTRATIONS];
-    if (!robust_read(tid,(uintptr_t)registered,snapshot,sizeof(snapshot))) return;
-    uintptr_t address=0;
-    for (unsigned i=0;i<REGISTRATIONS;i++) {
-        if (snapshot[i].tid==tid && snapshot[i].cookie==cookie) {
-            address=snapshot[i].head;
-            break;
-        }
-    }
-    struct list_head head;
-    if (!address || !robust_read(tid,address,&head,sizeof(head))) return;
-    uintptr_t entry=head.first;
-    for (unsigned n=0;n<ROBUST_LIST_LIMIT;n++) {
-        uintptr_t node=entry&~(uintptr_t)1, next;
-        if (!node || node==address || !robust_read(tid,node,&next,sizeof(next))) break;
-        if (node!=(head.pending&~(uintptr_t)1)) recover_node(tid,entry,head.offset);
-        if (next==entry) break;
-        entry=next;
-    }
-    recover_node(tid,head.pending,head.offset);
 }
