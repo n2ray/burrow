@@ -2,7 +2,7 @@
 use strict;
 use warnings;
 use IPC::SysV qw(IPC_PRIVATE SHM_RDONLY IPC_CREAT IPC_EXCL IPC_RMID IPC_NOWAIT IPC_STAT S_IRUSR S_IWUSR SETVAL GETVAL GETALL SETALL GETNCNT MSG_NOERROR);
-use POSIX qw(EINTR EAGAIN EIDRM E2BIG ENOMSG EEXIST);
+use POSIX qw(EINTR EAGAIN EIDRM E2BIG ENOMSG EEXIST EINVAL);
 use Time::HiRes qw(time sleep);
 
 my $fails = 0;
@@ -65,7 +65,12 @@ ok(defined $a && $a == $k, "keyed id = key");
 ok(!defined semget($k, 1, IPC_CREAT | IPC_EXCL | 0600) && $! == EEXIST, "IPC_EXCL: EEXIST");
 ok(semget($k, 0, 0) == $a, "find by key");
 ok(!defined semget($k, 5, 0), "more sems than the set: EINVAL");
+ok(semop($a, pack("s!3", 0, 1, 0)), "semop on the keyed set");
 semctl($a, 0, IPC_RMID, 0);
+ok(!semop($a, pack("s!3", 0, 1, IPC_NOWAIT)) && $! == EINVAL, "semop on a removed set: EINVAL (mapping not reused)");
+my $a2 = semget($k, 1, IPC_CREAT | 0600);
+ok(semop($a2, pack("s!3", 0, 1, 0)) && semctl($a2, 0, GETVAL, 0) == 1, "same key made again: a fresh set");
+semctl($a2, 0, IPC_RMID, 0);
 
 # Message queues
 my $q = msgget(IPC_PRIVATE, IPC_CREAT | 0600);
