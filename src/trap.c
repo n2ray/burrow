@@ -37,7 +37,7 @@ static const uint16_t trapped[] = {
 
 /* Trapped only with --robust: their ledger (managed-maps.c) has no reader without it. munmap and mremap
  * cannot be range-filtered. mmap (shared or fixed only) is conditional below. madvise never traps: the ledger
- * only cares that a view exists, and mark_owner() re-verifies it against /proc/<tid>/maps at owner death.
+ * only cares that a view exists, and recovery only follows robust lists through views.
  * mprotect traps for PROT_EXEC alone (execmod, do_mprotect()), with or without --robust. */
 static const uint16_t robust_only[] = {NR_munmap, 216 /* mremap */, NR_set_robust_list, NR_get_robust_list};
 

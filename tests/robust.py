@@ -72,4 +72,116 @@ os.read(ready[0], 1)
 os.kill(pid, signal.SIGKILL)
 os.waitpid(pid, 0)
 check("SIGKILL", 64)
+
+# glibc's own robust, process-shared mutexes: a forked owner is SIGKILLed while it holds one, and a
+# forked waiter gets EOWNERDEAD. The owner is reaped only afterwards: recovery must not wait for that.
+EOWNERDEAD, MUTEX = 130, 512
+
+
+def mutex_at(offset):
+    attr = ctypes.create_string_buffer(64)
+    libc.pthread_mutexattr_init(attr)
+    libc.pthread_mutexattr_setpshared(attr, 1)
+    libc.pthread_mutexattr_setrobust(attr, 1)
+    libc.pthread_mutex_init(ctypes.c_void_p(base + offset), attr)
+    return ctypes.c_void_p(base + offset)
+
+
+def owner_dies(name, cycles):
+    global fails
+    mutex = mutex_at(MUTEX)
+    owner = os.fork()
+    if owner == 0:
+        for _ in range(cycles):
+            libc.pthread_mutex_lock(mutex)
+            libc.pthread_mutex_unlock(mutex)
+        libc.pthread_mutex_lock(mutex)
+        os.write(ready[1], b"x")
+        time.sleep(60)
+        os._exit(0)
+    waiter = os.fork()
+    if waiter == 0:
+        signal.alarm(10)
+        for i in range(cycles + 1):  # contended while the owner cycles, then blocked on the dead owner
+            if i == cycles:
+                os.read(gate[0], 1)
+            r = libc.pthread_mutex_lock(mutex)
+            if r == EOWNERDEAD:
+                libc.pthread_mutex_consistent(mutex)
+            libc.pthread_mutex_unlock(mutex)
+            if r:
+                os._exit(0 if r == EOWNERDEAD else 1)
+        os._exit(1)
+    os.read(ready[0], 1)
+    os.kill(owner, signal.SIGKILL)
+    os.write(gate[1], b"x")
+    good = os.waitpid(waiter, 0)[1] == 0
+    os.waitpid(owner, 0)
+    print(("ok   " if good else "FAIL ") + "waiter gets EOWNERDEAD after owner SIGKILL (%s)" % name)
+    fails += not good
+
+
+owner_dies("pthread mutex", 0)
+owner_dies("after 20000 contended lock/unlock cycles", 20000)
+
+
+def result(good, what):
+    global fails
+    print(("ok   " if good else "FAIL ") + what)
+    fails += not good
+
+
+# The owner's leader thread exits first (a zombie, no memory) while another thread lives on, takes the
+# lock rounds later and is killed: the process's views must still be watched.
+mutex = mutex_at(MUTEX)
+owner = os.fork()
+if owner == 0:
+    def late():
+        time.sleep(0.2)
+        libc.pthread_mutex_lock(mutex)
+        os.write(ready[1], b"x")
+        time.sleep(60)
+    threading.Thread(target=late).start()
+    libc.pthread_exit(None)
+os.read(ready[0], 1)
+os.kill(owner, signal.SIGKILL)
+waiter = os.fork()
+if waiter == 0:
+    signal.alarm(10)
+    os._exit(0 if libc.pthread_mutex_lock(mutex) == EOWNERDEAD else 1)
+result(os.waitpid(waiter, 0)[1] == 0, "waiter gets EOWNERDEAD after a lone thread is killed, its leader gone")
+os.waitpid(owner, 0)
+
+# Priority inheritance: as the kernel, the lock is marked, a blocked waiter is not left hanging (the
+# kernel hands the rt_mutex over at the owner's exit) and a later locker gets EOWNERDEAD.
+attr = ctypes.create_string_buffer(64)
+libc.pthread_mutexattr_init(attr)
+libc.pthread_mutexattr_setpshared(attr, 1)
+libc.pthread_mutexattr_setrobust(attr, 1)
+if libc.pthread_mutexattr_setprotocol(attr, 1) == 0:  # PTHREAD_PRIO_INHERIT
+    for waiting in (True, False):
+        mutex = ctypes.c_void_p(base + MUTEX)
+        libc.pthread_mutex_init(mutex, attr)
+        owner = os.fork()
+        if owner == 0:
+            libc.pthread_mutex_lock(mutex)
+            os.write(ready[1], b"x")
+            time.sleep(60)
+            os._exit(0)
+        os.read(ready[0], 1)
+        waiter = os.fork()
+        if waiter == 0:
+            signal.alarm(10)
+            if not waiting:
+                os.read(gate[0], 1)
+            r = libc.pthread_mutex_lock(mutex)
+            os._exit(0 if r == EOWNERDEAD or (waiting and r == 0) else 1)
+        time.sleep(0.1)  # the waiter blocks in FUTEX_LOCK_PI
+        os.kill(owner, signal.SIGKILL)
+        os.waitpid(owner, 0)
+        if not waiting:
+            time.sleep(0.1)  # recovered by then
+            os.write(gate[1], b"x")
+        result(os.waitpid(waiter, 0)[1] == 0, "PI robust mutex after owner SIGKILL: %s" %
+               ("blocked waiter released" if waiting else "later locker gets EOWNERDEAD"))
 sys.exit(1 if fails else 0)
