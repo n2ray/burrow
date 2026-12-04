@@ -262,6 +262,8 @@ int open_waits(const char* host, long flags);
 int guest_walked(const char* resolved_guest);
 /* Records this process's root after chroot(), for /proc/<pid>/root in other processes. */
 void record_root(void);
+/* The bindings or the root changed: what path.c remembers of guest directories goes. */
+void bindings_changed(void);
 /* Whether the guest sees the host path @host (in the root or a binding). */
 int guest_sees(const char* host);
 /* host_path() for a call that creates nothing, in one walk when it can: *@fd

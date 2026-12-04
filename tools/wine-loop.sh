@@ -36,6 +36,7 @@ def rl():
         except OSError: pass
 for name, f in (("stat", lambda: os.stat(p)), ("stat-dd", lambda: os.stat(dd)), ("readlink", rl),
                 ("getxattr", lambda: os.getxattr(p, "user.DOSATTRIB")),
+                ("getxattr-dir", lambda: os.getxattr(p.rsplit("/", 1)[0], "user.DOSATTRIB")),
                 ("open", lambda: os.close(os.open(p, os.O_RDONLY)))):
     t = time.perf_counter()
     for _ in range(n):
@@ -43,6 +44,7 @@ for name, f in (("stat", lambda: os.stat(p)), ("stat-dd", lambda: os.stat(dd)), 
         except OSError: pass
     print("%-8s %.1f us/call (wall, incl. python)" % (name, (time.perf_counter() - t) / n * 1e6 / (len(comps) if name == "readlink" else 1)))
 PY
+sleep 5 # the prefix's directories older than a few seconds, as a game's (path.c's memo_name())
 run="$out/android-sim $out/$tag --robust -r $R -b /dev -b /proc -b /sys -B $H:/home/xdesk -w /root"
 if [ -n "$st" ]; then
   strace -f -o $out/$tag.strace $run -- /usr/bin/python3 /loop.py 3 >/dev/null 2>&1 || true
