@@ -24,13 +24,24 @@ cat > $R/loop.py <<'PY'
 import os, sys, time
 n = int(sys.argv[1])
 p = "/home/xdesk/.local/share/Steam/steamapps/compatdata/3167020/pfx/dosdevices/c:/users/steamuser/AppData/LocalLow/TeamSoda/Duckov/Saves/Options.ESN"
-for name, f in (("stat", lambda: os.stat(p)), ("getxattr", lambda: os.getxattr(p, "user.DOSATTRIB")),
+dd = p.rsplit("/", 1)[0] + "/.."
+q = p.split("/dosdevices/c:")[0] + "/dosdevices/c:"
+comps = []
+for part in p.split("/dosdevices/c:/")[1].split("/"):
+    q += "/" + part
+    comps.append(q)
+def rl():
+    for c in comps:
+        try: os.readlink(c)
+        except OSError: pass
+for name, f in (("stat", lambda: os.stat(p)), ("stat-dd", lambda: os.stat(dd)), ("readlink", rl),
+                ("getxattr", lambda: os.getxattr(p, "user.DOSATTRIB")),
                 ("open", lambda: os.close(os.open(p, os.O_RDONLY)))):
     t = time.perf_counter()
     for _ in range(n):
         try: f()
         except OSError: pass
-    print("%-8s %.1f us/call (wall, incl. python)" % (name, (time.perf_counter() - t) / n * 1e6))
+    print("%-8s %.1f us/call (wall, incl. python)" % (name, (time.perf_counter() - t) / n * 1e6 / (len(comps) if name == "readlink" else 1)))
 PY
 run="$out/android-sim $out/$tag --robust -r $R -b /dev -b /proc -b /sys -B $H:/home/xdesk -w /root"
 if [ -n "$st" ]; then
