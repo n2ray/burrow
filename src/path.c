@@ -525,12 +525,17 @@ static uint32_t memo_generation = 1; /* an entry never written has 0 */
 
 void bindings_changed(void) { __atomic_add_fetch(&memo_generation, 1, __ATOMIC_RELEASE); }
 
-static void memo_write(const char* p, long d, const struct kstat* dir, uint64_t ino, const char* name, long name_length) {
+/* The generation, taken before the walk: an entry it proves is written with it, so that a binding
+ * changed meanwhile by another thread leaves it stale, not current. */
+static uint32_t memo_now(void) { return __atomic_load_n(&memo_generation, __ATOMIC_ACQUIRE); }
+
+static void memo_write(const char* p, long d, uint32_t generation, const struct kstat* dir, uint64_t ino,
+                       const char* name, long name_length) {
     struct memo_entry* e = &memo[dir_hash(p, d)];
     uint32_t s = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
     if ((s & 1) || !__atomic_compare_exchange_n(&e->seq, &s, s + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
     e->length = (uint32_t) d;
-    e->generation = __atomic_load_n(&memo_generation, __ATOMIC_ACQUIRE);
+    e->generation = generation;
     e->name_length = (uint32_t) name_length;
     e->dev = dir->dev;
     e->ino = ino;
@@ -590,14 +595,14 @@ static int64_t seconds_now(void) {
  * changing its directory, which sets the directory's ctime from the clock: remembered with that
  * ctime if the clock, read before the lstat, is past it by more than the file system's coarseness
  * (a jiffy, 2 s for FAT), so that no later change can give the same ctime. */
-static int memo_name(const char* guest, long n, long d, const char* host, const struct kstat* dir) {
+static int memo_name(const char* guest, long n, long d, uint32_t generation, const char* host, const struct kstat* dir) {
     int64_t now = __atomic_load_n(&clock_seconds, __ATOMIC_RELAXED);
     if (dir->times[4] + 4 > now) now = seconds_now();
     struct kstat st;
     long r = sys(NR_newfstatat, AT_FDCWD, host, &st, AT_SYMLINK_NOFOLLOW);
     if (r == -ENOENT) return 1;
     if (r != 0 || (st.mode & S_IFMT) == S_IFLNK) return 0;
-    if (dir->times[4] + 4 <= now && n - d - 1 < MEMO_NAME) memo_write(guest, d, dir, dir->ino, guest + d + 1, n - d - 1);
+    if (dir->times[4] + 4 <= now && n - d - 1 < MEMO_NAME) memo_write(guest, d, generation, dir, dir->ino, guest + d + 1, n - d - 1);
     return 1;
 }
 
@@ -605,7 +610,7 @@ static int memo_name(const char* guest, long n, long d, const char* host, const 
  * its directory is still the one remembered (one stat) and, with @follow, its
  * last component no symlink; else the walk is to tell, and memo_prime() may
  * remember it after (0) or not (-1). */
-static int memo_hit(const char* guest, int follow, char* host) {
+static int memo_hit(const char* guest, int follow, uint32_t generation, char* host) {
     long n = length_of(guest), d = memo_dir(guest, n);
     struct memo_entry e;
     if (d == 0) return -1;
@@ -621,13 +626,13 @@ static int memo_hit(const char* guest, int follow, char* host) {
     if (!follow || (e.name_length == (uint32_t) (n - d - 1) && memcmp(e.name, guest + d + 1, n - d - 1) == 0 &&
                     st.times[4] == e.ctime[0] && st.times[5] == e.ctime[1]))
         return 1;
-    return memo_name(guest, n, d, host, &st);
+    return memo_name(guest, n, d, generation, host, &st);
 }
 
 /* After probe() proved @probed (@guest, its first symlink resolved by via_link(), or @guest itself):
  * remembers the directory of @guest with the inode probe() found, if the kernel's way there finds it.
  * Not a directory with no symlink for a call not @follow: one stat of it, as probe()'s. */
-static void memo_prime(const char* guest, const char* probed, int follow) {
+static void memo_prime(const char* guest, const char* probed, int follow, uint32_t generation) {
     long n = length_of(guest), d = memo_dir(guest, n), pn = length_of(probed), pd = memo_dir(probed, pn);
     char host[PATH_MAX];
     struct kstat st;
@@ -637,7 +642,7 @@ static void memo_prime(const char* guest, const char* probed, int follow) {
     if (h <= 0) return;
     memset(&st, 0, sizeof(st));
     if (trusted_dir(host, h)) { /* nothing to save: no lstat of it */
-        memo_write(guest, d, &st, 0, "", 0);
+        memo_write(guest, d, generation, &st, 0, "", 0);
         return;
     }
     if (!dir_cached(host, h, &dev, &ino)) return;
@@ -645,7 +650,7 @@ static void memo_prime(const char* guest, const char* probed, int follow) {
     if (h <= 0) return;
     host[h] = 0;
     if (sys(NR_newfstatat, AT_FDCWD, host, &st, 0) != 0) return;
-    memo_write(guest, d, &st, st.dev == dev && st.ino == ino ? ino : 0, "", 0);
+    memo_write(guest, d, generation, &st, st.dev == dev && st.ino == ino ? ino : 0, "", 0);
 }
 
 /* to_host() of the absolute guest path @guest when the kernel resolves it
@@ -1109,7 +1114,8 @@ long to_host(const char* guest, int follow, char* host, char* resolved) {
     uint64_t start = stats_start();
     char via[PATH_MAX], tidied[PATH_MAX];
     const char* g = unwind(guest, tidied) ? tidied : guest;
-    int memo = served ? memo_hit(g, follow, host) : -1;
+    uint32_t generation = memo_now();
+    int memo = served ? memo_hit(g, follow, generation, host) : -1;
     if (memo == 1) {
         stats_step(STATS_PROBE, start);
         return 0;
@@ -1117,7 +1123,7 @@ long to_host(const char* guest, int follow, char* host, char* resolved) {
     const char* p = no_openat2 && via_link(g, via) ? via : g;
     long r = probe(p, follow, host, resolved);
     if (r != -ELOOP) {
-        if (r == 0 && memo == 0) memo_prime(g, p, follow);
+        if (r == 0 && memo == 0) memo_prime(g, p, follow, generation);
         stats_step(STATS_PROBE, start);
         return r;
     }
@@ -1145,14 +1151,15 @@ long host_fd(long dirfd, const char* path, int follow, char* host, long* fd) {
     if (r < 0) return r;
     if (no_openat2) {
         char via[PATH_MAX];
-        int memo = memo_hit(guest, follow, host);
+        uint32_t generation = memo_now();
+        int memo = memo_hit(guest, follow, generation, host);
         if (memo == 1) {
             stats_step(STATS_PROBE, start);
             return 0;
         }
         int linked = via_link(guest, via) && direct(via) && host_of(via, length_of(via), host) >= 0; /* too long: host stays guest's */
         r = no_symlinks_path(host, follow);
-        if (r == 0 && memo == 0) memo_prime(guest, linked ? via : guest, follow);
+        if (r == 0 && memo == 0) memo_prime(guest, linked ? via : guest, follow, generation);
         if (r != -ELOOP) {
             stats_step(STATS_PROBE, start);
             return r;
