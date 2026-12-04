@@ -500,6 +500,154 @@ static void link_remember(const char* path, long link, const struct kstat* st, c
     __atomic_store_n(&e->seq, s + 2, __ATOMIC_RELEASE);
 }
 
+/* Without openat2 a path in a directory proven had the lstat of the symlink on
+ * its way (via_link()), of the directory, and with @follow of its last
+ * component, each call. Remembered here, per guest directory: the inode of the
+ * directory its walk found with no symlink on the way (dir_cache). A later path
+ * in it costs one stat of the directory as the guest names it, the kernel
+ * following its symlinks (Wine's dosdevices/c:): the same inode, the same
+ * trust as dir_cache's. The host path is then the guest's, symlinks unresolved:
+ * callers that give it back to the guest (getsockname()) ask @resolved, and are
+ * not served. One name of the directory found no symlink is kept with the
+ * directory's ctime (memo_name()). A binding changed (mount(), chroot()) has
+ * the walk take symlinks elsewhere than the kernel: all is forgotten. Read and
+ * written as dir_cache is; ino 0: the kernel's way is not the walk's (z: -> /). */
+#define MEMO 256
+#define MEMO_NAME 64
+struct memo_entry {
+    uint32_t seq, length, generation, name_length;
+    uint64_t dev, ino;
+    int64_t ctime[2];
+    char path[DIR_CACHE_PATH], name[MEMO_NAME];
+};
+static struct memo_entry memo[MEMO];
+static uint32_t memo_generation = 1; /* an entry never written has 0 */
+
+void bindings_changed(void) { __atomic_add_fetch(&memo_generation, 1, __ATOMIC_RELEASE); }
+
+static void memo_write(const char* p, long d, const struct kstat* dir, uint64_t ino, const char* name, long name_length) {
+    struct memo_entry* e = &memo[dir_hash(p, d)];
+    uint32_t s = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
+    if ((s & 1) || !__atomic_compare_exchange_n(&e->seq, &s, s + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    e->length = (uint32_t) d;
+    e->generation = __atomic_load_n(&memo_generation, __ATOMIC_ACQUIRE);
+    e->name_length = (uint32_t) name_length;
+    e->dev = dir->dev;
+    e->ino = ino;
+    e->ctime[0] = dir->times[4];
+    e->ctime[1] = dir->times[5];
+    memcpy(e->path, p, d);
+    memcpy(e->name, name, name_length);
+    __atomic_store_n(&e->seq, s + 2, __ATOMIC_RELEASE);
+}
+
+/* The entry of the guest directory @p (@d bytes) into @out; 0 if none. */
+static int memo_read(const char* p, long d, struct memo_entry* out) {
+    struct memo_entry* e = &memo[dir_hash(p, d)];
+    uint32_t s = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+    if (s & 1) return 0;
+    int hit = e->length == (uint32_t) d && memcmp(e->path, p, d) == 0 &&
+              e->generation == __atomic_load_n(&memo_generation, __ATOMIC_ACQUIRE) && e->name_length < MEMO_NAME;
+    out->dev = e->dev;
+    out->ino = e->ino;
+    out->ctime[0] = e->ctime[0];
+    out->ctime[1] = e->ctime[1];
+    out->name_length = e->name_length;
+    if (hit) memcpy(out->name, e->name, out->name_length);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return hit && __atomic_load_n(&e->seq, __ATOMIC_RELAXED) == s;
+}
+
+/* The length of the directory of the plain guest path @p (@n bytes) to remember, 0 if none: in the
+ * binding of @p, walked (as probe()). */
+static long memo_dir(const char* p, long n) {
+    long d = link_dir(p, n);
+    const struct bind* b = d ? binding_of(p, n) : 0;
+    return d && (b == 0 || b->walked) && binding_of(p, d) == b ? d : 0;
+}
+
+/* The clock in seconds, read at most once a second (the counter tells): a reading older
+ * than that only makes memo_name() remember less. */
+static int64_t clock_seconds;
+static uint64_t clock_ticks;
+
+static int64_t seconds_now(void) {
+    uint64_t t, hz;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t));
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    if (t - __atomic_load_n(&clock_ticks, __ATOMIC_RELAXED) >= hz) {
+        int64_t ts[2];
+        if (sys(113 /* clock_gettime */, 0 /* CLOCK_REALTIME */, ts, 0, 0) == 0) {
+            __atomic_store_n(&clock_seconds, ts[0], __ATOMIC_RELAXED);
+            __atomic_store_n(&clock_ticks, t, __ATOMIC_RELAXED);
+        }
+    }
+    return __atomic_load_n(&clock_seconds, __ATOMIC_RELAXED);
+}
+
+/* Whether the last component of @host, in the directory of @guest (@d of its @n bytes, stat @dir), is
+ * no symlink (or missing: a file to create, as probe() says): its lstat. A name is replaced only by
+ * changing its directory, which sets the directory's ctime from the clock: remembered with that
+ * ctime if the clock, read before the lstat, is past it by more than the file system's coarseness
+ * (a jiffy, 2 s for FAT), so that no later change can give the same ctime. */
+static int memo_name(const char* guest, long n, long d, const char* host, const struct kstat* dir) {
+    int64_t now = __atomic_load_n(&clock_seconds, __ATOMIC_RELAXED);
+    if (dir->times[4] + 4 > now) now = seconds_now();
+    struct kstat st;
+    long r = sys(NR_newfstatat, AT_FDCWD, host, &st, AT_SYMLINK_NOFOLLOW);
+    if (r == -ENOENT) return 1;
+    if (r != 0 || (st.mode & S_IFMT) == S_IFLNK) return 0;
+    if (dir->times[4] + 4 <= now && n - d - 1 < MEMO_NAME) memo_write(guest, d, dir, dir->ino, guest + d + 1, n - d - 1);
+    return 1;
+}
+
+/* to_host() of the plain guest path @guest through the memo, into @host: 1 if
+ * its directory is still the one remembered (one stat) and, with @follow, its
+ * last component no symlink; else the walk is to tell, and memo_prime() may
+ * remember it after (0) or not (-1). */
+static int memo_hit(const char* guest, int follow, char* host) {
+    long n = length_of(guest), d = memo_dir(guest, n);
+    struct memo_entry e;
+    if (d == 0) return -1;
+    if (!memo_read(guest, d, &e)) return 0;
+    if (e.ino == 0) return -1;
+    long h = host_of(guest, n, host), hd = h - (n - d); /* one binding: the same last component */
+    if (h < 0) return 0;
+    struct kstat st;
+    host[hd] = 0;
+    long r = sys(NR_newfstatat, AT_FDCWD, host, &st, 0);
+    host[hd] = '/';
+    if (r != 0 || st.dev != e.dev || st.ino != e.ino) return 0;
+    if (!follow || (e.name_length == (uint32_t) (n - d - 1) && memcmp(e.name, guest + d + 1, n - d - 1) == 0 &&
+                    st.times[4] == e.ctime[0] && st.times[5] == e.ctime[1]))
+        return 1;
+    return memo_name(guest, n, d, host, &st);
+}
+
+/* After probe() proved @probed (@guest, its first symlink resolved by via_link(), or @guest itself):
+ * remembers the directory of @guest with the inode probe() found, if the kernel's way there finds it.
+ * Not a directory with no symlink for a call not @follow: one stat of it, as probe()'s. */
+static void memo_prime(const char* guest, const char* probed, int follow) {
+    long n = length_of(guest), d = memo_dir(guest, n), pn = length_of(probed), pd = memo_dir(probed, pn);
+    char host[PATH_MAX];
+    struct kstat st;
+    uint64_t dev, ino;
+    if (d == 0 || pd == 0 || (probed == guest && !follow)) return;
+    long h = host_of(probed, pn, host) - (pn - pd);
+    if (h <= 0) return;
+    memset(&st, 0, sizeof(st));
+    if (trusted_dir(host, h)) { /* nothing to save: no lstat of it */
+        memo_write(guest, d, &st, 0, "", 0);
+        return;
+    }
+    if (!dir_cached(host, h, &dev, &ino)) return;
+    h = host_of(guest, n, host) - (n - d);
+    if (h <= 0) return;
+    host[h] = 0;
+    if (sys(NR_newfstatat, AT_FDCWD, host, &st, 0) != 0) return;
+    memo_write(guest, d, &st, st.dev == dev && st.ino == ino ? ino : 0, "", 0);
+}
+
 /* to_host() of the absolute guest path @guest when the kernel resolves it
  * as we would: a plain path, no binding left to the kernel, no symlink.
  * -ELOOP if not. */
@@ -928,6 +1076,7 @@ static int unwind(const char* guest, char* out) {
 
 long to_host(const char* guest, int follow, char* host, char* resolved) {
     char scratch[PATH_MAX];
+    int served = resolved == 0 && no_openat2; /* by the memo */
     if (resolved == 0) resolved = scratch;
     /* A guest process's root is the rootfs, not Android's "/", or the directory
      * it chroot()ed into (xdg-desktop-portal and flatpak-portal open it to tell
@@ -960,8 +1109,15 @@ long to_host(const char* guest, int follow, char* host, char* resolved) {
     uint64_t start = stats_start();
     char via[PATH_MAX], tidied[PATH_MAX];
     const char* g = unwind(guest, tidied) ? tidied : guest;
-    long r = no_openat2 && via_link(g, via) ? probe(via, follow, host, resolved) : probe(g, follow, host, resolved);
+    int memo = served ? memo_hit(g, follow, host) : -1;
+    if (memo == 1) {
+        stats_step(STATS_PROBE, start);
+        return 0;
+    }
+    const char* p = no_openat2 && via_link(g, via) ? via : g;
+    long r = probe(p, follow, host, resolved);
     if (r != -ELOOP) {
+        if (r == 0 && memo == 0) memo_prime(g, p, follow);
         stats_step(STATS_PROBE, start);
         return r;
     }
@@ -989,8 +1145,14 @@ long host_fd(long dirfd, const char* path, int follow, char* host, long* fd) {
     if (r < 0) return r;
     if (no_openat2) {
         char via[PATH_MAX];
-        if (via_link(guest, via) && direct(via)) host_of(via, length_of(via), host); /* too long: host stays guest's */
+        int memo = memo_hit(guest, follow, host);
+        if (memo == 1) {
+            stats_step(STATS_PROBE, start);
+            return 0;
+        }
+        int linked = via_link(guest, via) && direct(via) && host_of(via, length_of(via), host) >= 0; /* too long: host stays guest's */
         r = no_symlinks_path(host, follow);
+        if (r == 0 && memo == 0) memo_prime(guest, linked ? via : guest, follow);
         if (r != -ELOOP) {
             stats_step(STATS_PROBE, start);
             return r;

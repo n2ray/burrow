@@ -601,11 +601,13 @@ static long socket_address(const char* addr, long length, int follow, void* un, 
     }* out = un;
     *dir = -1;
     if (addr == 0 || length <= 2 || *(const uint16_t*) addr != AF_UNIX || addr[2] == 0 /* abstract */) return 0;
-    char path[109], host[PATH_MAX];
+    char path[109], host[PATH_MAX], guest[PATH_MAX], resolved[PATH_MAX];
     long n = length - 2 < 108 ? length - 2 : 108;
     memcpy(path, addr + 2, n);
     path[n] = 0;
-    long r = host_path(AT_FDCWD, path, follow, host);
+    /* @resolved asked: the host path, given back by getsockname(), names no symlink (path.c's memo would). */
+    long r = guest_absolute(AT_FDCWD, path, guest);
+    if (r >= 0) r = to_host(guest, follow, host, resolved);
     if (r < 0) return r;
     long h = length_of(host);
     if (h >= 108) {
@@ -1414,6 +1416,7 @@ static long add_binding(const char* guest, long g, const char* host, long h, int
     b->host_length = h;
     b->walked = walked;
     if (i == cfg.bind_count) cfg.bind_count++;
+    bindings_changed();
     return 0;
 }
 
@@ -1526,6 +1529,7 @@ static long do_umount(const char* target) {
         kept++;
     }
     cfg.bind_count = kept;
+    bindings_changed();
     return 0;
 }
 
@@ -1572,6 +1576,7 @@ static long do_chroot(const char* path) {
         memmove(k->guest, b->guest + g, k->guest_length + 1);
     }
     cfg.bind_count = kept;
+    bindings_changed();
     memcpy(cfg.root, root, n + 1);
     cfg.root_length = n;
     /* The kept paths (-k) are in the new root too, unless it mounted something there itself. */
@@ -1629,6 +1634,7 @@ static long do_pivot_root(const char* new_root, const char* put_old) {
                 kept++;
             }
             cfg.bind_count = kept;
+            bindings_changed();
         }
         if (own >= 0 && covered.guest_length == n && same(covered.guest, to)) {
             memcpy(below, old, o);
