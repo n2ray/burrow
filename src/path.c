@@ -868,6 +868,64 @@ static long proc_fd_guest(const char* p, char* out) {
     return 1;
 }
 
+/* The guest directory @q (plain) as the walk resolves it, in @out, if the host
+ * has it a directory with no symlink on the way: through the link cache (primed
+ * by one walk of @q when it has no entry yet), else as it is. 0 if not proven. */
+static int proven_dir(const char* q, char* out) {
+    char host[PATH_MAX], scratch[PATH_MAX];
+    for (int again = 0; again < 2; again++) {
+        int via = via_link(q, out);
+        const char* r = via ? out : q;
+        long n = length_of(r);
+        const struct bind* b = plain(r) ? binding_of(r, n) : 0;
+        /* as probe(): a walked binding is the host's; its own root is no directory proven (dir_no_symlinks() trusts it) */
+        if (plain(r) && (b == 0 || (b->walked && b->guest_length < n)) && host_of(r, n, host) >= 0) {
+            long depth = 0;
+            for (const char* c = host; *c; c++) depth += *c == '/';
+            if (depth > 64) return 0; /* dir_no_symlinks() recurses: the walk takes such paths */
+            if (dir_no_symlinks(host, length_of(host)) == 0) {
+                if (!via) memcpy(out, q, n + 1);
+                return 1;
+            }
+        }
+        if (again == 0 && !via) walk(q, 1, host, scratch); /* remembers the first symlink of q */
+    }
+    return 0;
+}
+
+/* Without openat2 a guest path with ".." took the slow walk. "a/b/.." is "a"
+ * when "a/b" is proven a real directory (no symlink in it, no binding): @out
+ * is @guest with each ".." so tidied, a plain path to probe. 0 if there is no
+ * ".." or one is not proven: the walk decides then (symlinks, ENOTDIR,
+ * ENOENT, bindings, the root). */
+static int unwind(const char* guest, char* out) {
+    if (!no_openat2 || copy(out, PATH_MAX, guest) < 0) return 0;
+    for (int n = 0; n < 8; n++) {
+        long s = 1, e;
+        for (;;) {
+            while (out[s] == '/') s++;
+            if (out[s] == 0) return n > 0;
+            for (e = s; out[e] != 0 && out[e] != '/'; e++) {}
+            if (e - s == 2 && out[s] == '.' && out[s + 1] == '.') break;
+            s = e;
+        }
+        if (s < 2) return 0; /* the root's ".." */
+        char q[PATH_MAX], r[PATH_MAX], tail[PATH_MAX];
+        memcpy(q, out, s - 1);
+        q[s - 1] = 0;
+        if (!proven_dir(q, r)) return 0;
+        long p = length_of(r), t = length_of(out + e);
+        while (p > 1 && r[p - 1] != '/') p--;
+        p--; /* r without its last component */
+        if (p + t + 1 >= PATH_MAX) return 0;
+        memcpy(tail, out + e, t + 1);
+        memcpy(out, r, p);
+        memcpy(out + p, tail, t + 1);
+        if (p + t == 0) out[0] = '/', out[1] = 0;
+    }
+    return 0;
+}
+
 long to_host(const char* guest, int follow, char* host, char* resolved) {
     char scratch[PATH_MAX];
     if (resolved == 0) resolved = scratch;
@@ -900,8 +958,9 @@ long to_host(const char* guest, int follow, char* host, char* resolved) {
     }
     if (via_fd > 0) return to_host(from_fd, follow, host, resolved);
     uint64_t start = stats_start();
-    char via[PATH_MAX];
-    long r = no_openat2 && via_link(guest, via) ? probe(via, follow, host, resolved) : probe(guest, follow, host, resolved);
+    char via[PATH_MAX], tidied[PATH_MAX];
+    const char* g = unwind(guest, tidied) ? tidied : guest;
+    long r = no_openat2 && via_link(g, via) ? probe(via, follow, host, resolved) : probe(g, follow, host, resolved);
     if (r != -ELOOP) {
         stats_step(STATS_PROBE, start);
         return r;

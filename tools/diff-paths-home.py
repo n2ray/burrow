@@ -37,5 +37,8 @@ def op(p):
         os.close(fd)
 
 for p in paths:
-    for v in (p, p + "/", p + "/.", p + "/..", p + "/../" + os.path.basename(p), p + "/x", "/../.." + p, p.replace("/", "//")):
+    for v in (p, p + "/", p + "/.", p + "/..", p + "/../" + os.path.basename(p), p + "/x", "/../.." + p, p.replace("/", "//"),
+              p + "/../..", p + "/../../", p + "/../../..", p + "/../../" + os.path.basename(os.path.dirname(p)) + "/x",
+              p + "/./../.", p + "/..//", p + "/../" + os.path.basename(p) + "/..", p + "/../nope", p + "/../../nope/..",
+              os.path.dirname(p) + "/../" + os.path.basename(os.path.dirname(p)) + "/" + os.path.basename(p)):
         print(v, res(lambda q: st(q, True), v), res(lambda q: st(q, False), v), res(op, v), res(os.readlink, v))
