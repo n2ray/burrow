@@ -76,21 +76,77 @@ static volatile int stop_requested;
 static long main_child = -1;
 static int main_status = -1; /* its wait status, once reaped */
 
+/* Opt-in: observe only the child that we launch and descendants automatically
+ * reported by the kernel. We never scan /proc for trace attachment targets. */
+#define NR_ptrace 117
+#define PTRACE_CONT 7
+#define PTRACE_SEIZE 0x4206
+#define PTRACE_LISTEN 0x4208
+#define PTRACE_EVENT_EXIT 6
+#define PTRACE_EVENT_STOP 128
+#define WAIT_ALL 0x40000000
+static int tracing;
+extern void robust_supervisor_exit(long tid);
+extern int managed_pool_init(void);
+extern void managed_pool_guest(void);
+
+/* Keep the procfs directory alive while its tracee can have a robust
+ * registration. On Android the dentry can otherwise be reclaimed and
+ * recreated with a different inode while the same thread is still alive.
+ * Descriptors stay in the supervisor, outside the guest's fd table. */
+static struct task_pin { long tid, fd; } pins[MAX_PROCESSES];
+static unsigned pin_count;
+
+static void pin_task(long tid) {
+    for (unsigned i = 0; i < pin_count; i++)
+        if (pins[i].tid == tid) return;
+    if (pin_count == MAX_PROCESSES) return;
+    char path[40] = "/proc/";
+    format_unsigned(path + 6, (unsigned long)tid);
+    long fd = sys(NR_openat, AT_FDCWD, path, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+    if (fd >= 0) pins[pin_count++] = (struct task_pin){tid, fd};
+}
+
+static void unpin_task(long tid) {
+    for (unsigned i = 0; i < pin_count; i++) {
+        if (pins[i].tid != tid) continue;
+        sys(NR_close, pins[i].fd, 0, 0, 0);
+        pins[i] = pins[--pin_count];
+        return;
+    }
+}
+
 static void reaped(long pid, int status) {
+    if (tracing && (status & 0xff) == 0x7f) {
+        unsigned event = (unsigned)status >> 16;
+        unsigned sig = ((unsigned)status >> 8) & 0xff;
+        if (event == PTRACE_EVENT_STOP) pin_task(pid);
+        if (event == 4 /* PTRACE_EVENT_EXEC */) {
+            unsigned long former_tid = 0;
+            if (sys(NR_ptrace, 0x4201 /* PTRACE_GETEVENTMSG */, pid, 0, (long)&former_tid) == 0 &&
+                former_tid && former_tid != (unsigned long)pid) {
+                unpin_task((long)former_tid);
+                unpin_task(pid);
+            }
+            pin_task(pid);
+        }
+        if (event == PTRACE_EVENT_EXIT) robust_supervisor_exit(pid);
+        /* SEIZE reports inherited job control stops separately from signal
+         * delivery. LISTEN keeps the task stopped until SIGCONT. */
+        if (event == PTRACE_EVENT_STOP && sig >= 19 && sig <= 22) {
+            sys(NR_ptrace, PTRACE_LISTEN, pid, 0, 0);
+        } else {
+            sys(NR_ptrace, PTRACE_CONT, pid, 0, event ? 0 : sig);
+        }
+        return;
+    }
+    if (tracing) unpin_task(pid);
     if (pid == main_child) main_status = status;
 }
 
-/* With --robust the supervisor sleeps on the gate page, not in wait4(): a signal
- * pokes it, so one that arrives before the futex wait is not lost. */
 static void on_stop(int sig) {
     (void) sig;
     stop_requested = 1;
-    if (cfg.robust) managed_poke();
-}
-
-static void on_child(int sig) {
-    (void) sig;
-    managed_poke();
 }
 
 /* The parent of process @pid, from /proc/<pid>/stat, or -1. */
@@ -155,25 +211,18 @@ static void kill_tree(void) {
             if (mine[i] && sys(NR_kill, pids[i], SIGKILL, 0, 0) == 0) killed++;
         int status;
         long pid;
-        while ((pid = sys(NR_wait4, -1, &status, 1 /* WNOHANG */, 0)) > 0) reaped(pid, status);
+        while ((pid = sys(NR_wait4, -1, &status, (tracing ? WAIT_ALL : 0) | 1 /* WNOHANG */, 0)) > 0) reaped(pid, status);
         if (killed == 0) return;
     }
 }
 
 static __attribute__((noreturn)) void supervise(long child) {
     main_child = child;
-    if (cfg.robust) {
-        struct ksigaction child_signal = {(uintptr_t) on_child, 0, 0, 0};
-        sys(NR_rt_sigaction, SIGCHLD, &child_signal, 0, 8);
-    }
     while (main_status < 0) {
         int status;
-        unsigned seen = cfg.robust ? managed_wakes() : 0;
-        long r = sys(NR_wait4, -1, &status, cfg.robust ? 1 /* WNOHANG */ : 0, 0);
+        long r = sys(NR_wait4, -1, &status, tracing ? WAIT_ALL : 0, 0);
         if (r > 0) reaped(r, status);
         else if (r == -EINTR && stop_requested) kill_tree();
-        else if (r == 0 && stop_requested) stop_requested = 0, kill_tree();
-        else if (r == 0) managed_wait(seen, managed_supervise());
         else if (r != -EINTR) break; /* ECHILD */
     }
     kill_tree();
@@ -274,11 +323,36 @@ static void launch(long argc, char** argv, char** envp) {
         say("robust mapping pool unavailable", "", 0);
         robust_requested = 0;
     }
-    cfg.robust = robust_requested;
+    int gate[2];
+    if (robust_requested && sys(59 /* pipe2 */, gate, O_CLOEXEC, 0, 0) < 0)
+        die("cannot create robust supervision gate", 0);
     long child = sys6(NR_clone, SIGCHLD, 0, 0, 0, 0, 0);
     if (child < 0) die("cannot fork", 0);
-    if (child > 0) supervise(child);
-    if (robust_requested) managed_pool_guest();
+    if (child > 0) {
+        if (robust_requested) {
+            sys(NR_close, gate[0], 0, 0, 0);
+            /* FORK, VFORK, CLONE, EXEC (no synthetic SIGTRAP), EXIT. */
+            unsigned options = 2 | 4 | 8 | 16 | 64;
+            unsigned char enabled = sys(NR_ptrace, PTRACE_SEIZE, child, 0, options) == 0;
+            tracing = enabled;
+            if (enabled) pin_task(child);
+            if (!enabled) say("robust supervision unavailable", "", 0);
+            long written;
+            do written = sys(NR_write, gate[1], &enabled, 1, 0); while (written == -EINTR);
+            sys(NR_close, gate[1], 0, 0, 0);
+        }
+        supervise(child);
+    }
+    if (robust_requested) {
+        sys(NR_close, gate[1], 0, 0, 0);
+        unsigned char enabled = 0;
+        long received;
+        do received = sys(NR_read, gate[0], &enabled, 1, 0); while (received == -EINTR);
+        sys(NR_close, gate[0], 0, 0, 0);
+        if (received != 1) die("lost robust supervisor", 0);
+        managed_pool_guest();
+        cfg.robust = enabled;
+    }
     struct ksigaction dfl = {0, 0, 0, 0};
     for (int s = 0; s < 3; s++) sys(NR_rt_sigaction, stop_signals[s], &dfl, 0, 8);
     /* The app's blocked signals (SIGQUIT, SIGUSR1, SIGPIPE, 32: glibc's SIGCANCEL) are not the guest's. */
