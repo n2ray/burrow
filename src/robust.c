@@ -23,16 +23,25 @@ int robust_read(long tid, uintptr_t remote, void *local, size_t bytes) {
     return sys6(NR_process_vm_readv,tid,(long)&here,1,(long)&there,1,0)==(long)bytes;
 }
 
-/* The procfs inode remains tied to the struct pid, including while the
- * thread is exit-stopped. Never accept a registration by numerical TID alone.
- * Use the identical proc path in the guest and supervisor. */
+/* Never accept a registration by numerical TID alone: a recycled tid has
+ * another start time (/proc/<tid>/stat field 22, in ticks since boot). Not the
+ * procfs inode: once its dentry is reclaimed (memory pressure) a live thread
+ * gets a new one, and get_robust_list() said NULL to Steam's self-check. */
 static long read_task_cookie(long tid, uint64_t *out) {
-    char path[40]="/proc/";
-    format_unsigned(path+6,(unsigned long)tid);
-    struct kstat st;
-    long r=sys(NR_newfstatat,AT_FDCWD,path,&st,0);
-    if (r<0) return r;
-    *out=st.ino;
+    char path[40]="/proc/", buf[512];
+    memcpy(format_unsigned(path+6,(unsigned long)tid),"/stat",6);
+    long fd=sys(NR_openat,AT_FDCWD,path,O_RDONLY|O_CLOEXEC,0);
+    if (fd<0) return fd;
+    long n=sys(NR_read,fd,buf,sizeof(buf)-1,0);
+    sys(NR_close,fd,0,0,0);
+    if (n<=0) return -ESRCH;
+    buf[n]=0;
+    long at=n;
+    while (at>0 && buf[at-1]!=')') at--; /* comm may hold anything, ")" included */
+    const char *p=buf+at;
+    for (int field=2;field<22 && *p;p++) if (*p==' ') field++;
+    if (!*p) return -ESRCH;
+    *out=parse_unsigned(&p)+1;
     return 0;
 }
 
