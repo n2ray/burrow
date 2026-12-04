@@ -29,6 +29,7 @@ static const uint16_t trapped[] = {
     NR_recvfrom, NR_getsockname, NR_getpeername, NR_shmget, NR_shmctl, NR_shmat, NR_shmdt, NR_chroot,
     NR_semget, NR_semctl, NR_semtimedop, NR_semop, NR_msgget, NR_msgctl, NR_msgrcv, NR_msgsnd,
     NR_clone3, /* ENOSYS, as under Android: CLONE_CLEAR_SIGHAND would drop our handler */
+    117 /* ptrace: a guest tracer must not attach, see emulate() */,
     NR_mount, NR_umount2, NR_unshare, 41 /* pivot_root */,
     /* ENOSYS: the new mount API takes paths we would not translate (libglnx,
      * Flatpak's, opened the host's root with open_tree()), and falls back. */
@@ -37,7 +38,7 @@ static const uint16_t trapped[] = {
 
 /* Trapped only with --robust: their ledger (managed-maps.c) has no reader without it. munmap and mremap
  * cannot be range-filtered. mmap (shared or fixed only) is conditional below. madvise never traps: the ledger
- * only cares that a view exists, and mark_owner() re-verifies it against /proc/<tid>/maps at owner death.
+ * only cares that a view exists, and recovery only follows robust lists through views.
  * mprotect traps for PROT_EXEC alone (execmod, do_mprotect()), with or without --robust. */
 static const uint16_t robust_only[] = {NR_munmap, 216 /* mremap */, NR_set_robust_list, NR_get_robust_list};
 
@@ -1732,6 +1733,12 @@ static long emulate(long nr, const uint64_t* x) {
     case NR_set_robust_list: case NR_get_robust_list:
         if (cfg.robust) return robust_registration(nr, x);
         return sys6(nr, x[0], x[1], x[2], 0, 0, 0);
+    case 117 /* ptrace */:
+        /* TRACEME, ATTACH, SEIZE: refused, as when --robust's supervisor traced every guest. A guest
+         * tracer stops at our SIGSYS, and breakpad's dumper detaches with signal 0: the syscall
+         * is lost, and ATTACH's SIGSTOP, still pending, freezes the process with no tracer. */
+        if (x[0] == 0 || x[0] == 16 || x[0] == 0x4206) return -EPERM;
+        return sys6(nr, x[0], x[1], x[2], x[3], 0, 0);
     case NR_mmap: case NR_munmap: case 216: case 233: return managed_vm_call(nr,x);
     case NR_openat: {
         long flags = (long) x[2];
