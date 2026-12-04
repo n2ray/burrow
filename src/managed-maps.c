@@ -93,9 +93,11 @@ void managed_pool_guest(void) {
 /* Dedicated page in Burrow's fixed image; cannot collide with normal app mappings.
  * Shared by every guest and the supervisor: what recovery needs once a guest's
  * memory is gone. A record is free while its pid is 0, being written while ~0.
- * An image is a guest process between execs. */
+ * A view record can be freed and claimed again by a guest while the supervisor
+ * reads it: its seq changes with every claim. An image is a guest process
+ * between execs. */
 struct published_thread { uint32_t pid, tid; uint64_t image, head; int64_t offset; };
-struct published_view { uint32_t pid, pad; uint64_t image, base, size, inode; };
+struct published_view { uint32_t pid, seq; uint64_t image, base, size, inode; };
 #define PUBLISHED_THREADS 768
 #define PUBLISHED_VIEWS 960
 struct gate {
@@ -153,10 +155,29 @@ static void publish_view(uint32_t pid,const struct view *v) {
         struct published_view *p=&gate.views[i];
         uint32_t expected=0;
         if (!__atomic_compare_exchange_n(&p->pid,&expected,~0u,0,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) continue;
-        p->image=image; p->base=v->base; p->size=v->size; p->inode=v->inode;
+        __atomic_store_n(&p->seq,p->seq+1,__ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE); /* the new seq before the new fields */
+        __atomic_store_n(&p->image,image,__ATOMIC_RELAXED);
+        __atomic_store_n(&p->base,v->base,__ATOMIC_RELAXED);
+        __atomic_store_n(&p->size,v->size,__ATOMIC_RELAXED);
+        __atomic_store_n(&p->inode,v->inode,__ATOMIC_RELAXED);
         __atomic_store_n(&p->pid,pid,__ATOMIC_RELEASE);
         return;
     }
+}
+
+/* A consistent copy of view record @i, if it is published. */
+static int view_record(unsigned i,struct published_view *out) {
+    struct published_view *p=&gate.views[i];
+    uint32_t pid=__atomic_load_n(&p->pid,__ATOMIC_ACQUIRE), seq=__atomic_load_n(&p->seq,__ATOMIC_ACQUIRE);
+    if (!pid || pid==~0u) return 0;
+    out->image=__atomic_load_n(&p->image,__ATOMIC_RELAXED);
+    out->base=__atomic_load_n(&p->base,__ATOMIC_RELAXED);
+    out->size=__atomic_load_n(&p->size,__ATOMIC_RELAXED);
+    out->inode=__atomic_load_n(&p->inode,__ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    out->pid=pid; out->seq=seq;
+    return __atomic_load_n(&p->seq,__ATOMIC_RELAXED)==seq && __atomic_load_n(&p->pid,__ATOMIC_RELAXED)==pid;
 }
 
 /* @base 0: all of this image's views (tracking abandoned). */
@@ -327,14 +348,39 @@ static int alive(uint32_t tid,uint64_t id) {
     return r==8 ? seen==id : r==-EPERM;
 }
 
+/* Whether image @id of process @pid has a thread left: its leader may have
+ * exited (a zombie, no memory) while other threads still run. */
+static int image_alive(uint32_t pid,uint64_t id) {
+    if (alive(pid,id)) return 1;
+    char path[40]="/proc/";
+    memcpy(format_unsigned(path+6,pid),"/task",6);
+    long dir=sys(NR_openat,AT_FDCWD,path,O_RDONLY|O_DIRECTORY|O_CLOEXEC,0);
+    if (dir<0) return 0;
+    char entries[4096];
+    long n;
+    int found=0;
+    while (!found && (n=sys(NR_getdents64,dir,entries,sizeof entries,0))>0) {
+        for (long at=0;at<n && !found;at+=*(uint16_t *)(entries+at+16)) {
+            const char *name=entries+at+19;
+            if (*name>='1' && *name<='9') found=alive((uint32_t)parse_unsigned(&name),id);
+        }
+    }
+    sys(NR_close,dir,0,0,0);
+    return found;
+}
+
+/* A view record of @t's image, sized within its memfd (sealed at MAX_LENGTH). */
+static int thread_view(const struct published_thread *t,unsigned i,struct published_view *v) {
+    return view_record(i,v) && v->pid==t->pid && v->image==t->image && v->size>=8 && v->size<=MAX_LENGTH;
+}
+
 /* The pointer at guest @address of @t's process, if it lies in one of its views. */
 static int guest_pointer(const struct published_thread *t,uintptr_t address,uintptr_t *value) {
+    struct published_view v;
     for (unsigned i=0;i<PUBLISHED_VIEWS;i++) {
-        struct published_view *v=&gate.views[i];
-        if (__atomic_load_n(&v->pid,__ATOMIC_ACQUIRE)!=t->pid || v->image!=t->image ||
-            address<v->base || v->size<8 || address-v->base>v->size-8) continue;
-        long fd=pool_fd(v->inode);
-        return fd>=0 && sys6(NR_pread64,fd,(long)value,8,(long)(address-v->base),0,0)==8;
+        if (!thread_view(t,i,&v) || address<v.base || address-v.base>v.size-8) continue;
+        long fd=pool_fd(v.inode);
+        return fd>=0 && sys6(NR_pread64,fd,(long)value,8,(long)(address-v.base),0,0)==8;
     }
     return 0;
 }
@@ -354,12 +400,20 @@ static int listed(const struct published_thread *t,uintptr_t node) {
     return 0;
 }
 
-/* ponytail: scans each view of the process (up to 1 MiB) per dead thread. */
+/* As the kernel's handle_futex_death(): FUTEX_OWNER_DIED, FUTEX_WAITERS kept,
+ * then a wake if there are waiters. For a priority-inheritance futex too: the
+ * kernel marks it the same way and only skips the wake, and FUTEX_WAKE on one
+ * with waiters fails (EINVAL) without effect. Its waiters sleep on the kernel's
+ * rt_mutex, which the kernel itself hands over at the owner's exit
+ * (exit_pi_state_list), with or without a robust list.
+ * Known limits: the pending entry (taken, not yet linked, or unlinked, not yet
+ * released) lives only in the dead thread's private head, so it is missed; and
+ * a tid that this image reuses within one round (20 ms) hides the death.
+ * ponytail: scans each view of the process (up to 1 MiB) per dead thread. */
 static void recover(const struct published_thread *t) {
+    struct published_view v;
     for (unsigned i=0;i<PUBLISHED_VIEWS;i++) {
-        struct published_view v=gate.views[i];
-        if (__atomic_load_n(&gate.views[i].pid,__ATOMIC_ACQUIRE)!=t->pid || v.image!=t->image ||
-            v.size>MAX_LENGTH) continue;
+        if (!thread_view(t,i,&v)) continue;
         long fd=pool_fd(v.inode);
         long alias=fd<0 ? -1 : sys6(NR_mmap,0,v.size,PROT_READ|PROT_WRITE,SHARED,fd,0);
         if (alias<0) continue;
@@ -396,15 +450,15 @@ int managed_supervise(void) {
     }
     /* A view goes with its image, once no thread of it is left to recover. */
     for (unsigned i=0;i<PUBLISHED_VIEWS;i++) {
-        struct published_view *v=&gate.views[i];
-        uint32_t pid=__atomic_load_n(&v->pid,__ATOMIC_ACQUIRE);
-        if (!pid) continue;
-        watching=1;
-        if (pid==~0u || alive(pid,v->image)) continue;
+        struct published_view v;
+        if (__atomic_load_n(&gate.views[i].pid,__ATOMIC_ACQUIRE)) watching=1;
+        if (!view_record(i,&v) || image_alive(v.pid,v.image)) continue;
         unsigned n=0;
-        while (n<PUBLISHED_THREADS && !(__atomic_load_n(&gate.threads[n].pid,__ATOMIC_ACQUIRE)==pid &&
-               gate.threads[n].image==v->image)) n++;
-        if (n==PUBLISHED_THREADS) __atomic_store_n(&v->pid,0,__ATOMIC_RELEASE);
+        while (n<PUBLISHED_THREADS && !(__atomic_load_n(&gate.threads[n].pid,__ATOMIC_ACQUIRE)==v.pid &&
+               gate.threads[n].image==v.image)) n++;
+        uint32_t expected=v.pid; /* still the record copied above */
+        if (n==PUBLISHED_THREADS && __atomic_load_n(&gate.views[i].seq,__ATOMIC_ACQUIRE)==v.seq)
+            __atomic_compare_exchange_n(&gate.views[i].pid,&expected,0,0,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
     }
     return watching;
 }
