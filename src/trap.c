@@ -1848,9 +1848,16 @@ static long emulate(long nr, const uint64_t* x) {
         if (r < 0) return r;
         r = host_path((long) (int) x[2], (const char*) x[3], 0, to);
         if (r < 0) return r;
-        r = sys6(NR_linkat, AT_FDCWD, (long) from, AT_FDCWD, (long) to, flags & AT_SYMLINK_FOLLOW, 0);
-        if (r != -EACCES && r != -EPERM) return r;
-        r = l2s_link(from, to);
+        struct kstat known;
+        int skip = l2s_refused(from, to, &known);
+        if (!skip) {
+            r = sys6(NR_linkat, AT_FDCWD, (long) from, AT_FDCWD, (long) to, flags & AT_SYMLINK_FOLLOW, 0);
+            if (r == 0) l2s_granted();
+            if (r != -EACCES && r != -EPERM) return r;
+        }
+        long kernel = skip ? -EPERM : r;
+        r = l2s_link(from, to, skip ? &known : 0);
+        if (kernel == -EPERM && !skip && r == 0) l2s_refusal(from);
         if (r != -EACCES) return r;
         /* Root links in read-only directories (dpkg's backup link of a file it replaces): the
          * faked link renames the file and adds symlinks beside it and at @to. */
@@ -1858,7 +1865,7 @@ static long emulate(long nr, const uint64_t* x) {
         uint32_t from_mode, to_mode;
         int from_unlocked = unlock_dir(from, from_dir, &from_mode);
         int to_unlocked = unlock_dir(to, to_dir, &to_mode);
-        if (from_unlocked || to_unlocked) r = l2s_link(from, to);
+        if (from_unlocked || to_unlocked) r = l2s_link(from, to, 0);
         if (to_unlocked) relock_dir(to_dir, to_mode);
         if (from_unlocked) relock_dir(from_dir, from_mode);
         return r;

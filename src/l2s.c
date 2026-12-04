@@ -305,27 +305,74 @@ static long new_chain(const char* old, const char* dir, long dir_length, const c
     return r;
 }
 
-long l2s_link(const char* old, const char* new) {
-    char intermediate[PATH_MAX], final[PATH_MAX], next[PATH_MAX];
+/* Devices whose filesystem refused a hard link with EPERM (SELinux refuses apps
+ * all of them), so that the next link on one is faked without asking the kernel
+ * (a refusal is a trip through the security module and its audit: ~10 us).
+ * Learned only from a refusal the fake then got through (a directory or an
+ * immutable file is refused alone); every 32nd link asks anyway, and a link
+ * the kernel grants forgets all. A pair of directories on one device only: the
+ * kernel says EXDEV before it says EPERM. */
+#define REFUSED 4
+static uint64_t refused_dev[REFUSED];
+static uint32_t refused_next, refused_skips;
+
+static int is_refused(uint64_t dev) {
+    for (int i = 0; i < REFUSED; i++)
+        if (refused_dev[i] == dev) return 1;
+    return 0;
+}
+
+int l2s_refused(const char* old, const char* new, struct kstat* st) {
+    if (refused_dev[0] == 0) return 0; /* nothing learned: no extra syscall where links work */
+    char dir[PATH_MAX];
+    long n = length_of(new);
+    if (n >= PATH_MAX || sys(NR_newfstatat, AT_FDCWD, old, st, AT_SYMLINK_NOFOLLOW) != 0 || !is_refused(st->dev)) return 0;
+    struct kstat to;
+    /* A name taken is EEXIST from the kernel, before it looks at permissions. */
+    if (sys(NR_newfstatat, AT_FDCWD, new, &to, AT_SYMLINK_NOFOLLOW) != -ENOENT) return 0;
+    memcpy(dir, new, n + 1);
+    while (n > 1 && dir[n - 1] != '/') n--;
+    dir[n > 1 ? n - 1 : 1] = 0;
+    return sys(NR_newfstatat, AT_FDCWD, dir, &to, 0) == 0 && to.dev == st->dev && ++refused_skips % 32 != 0;
+}
+
+void l2s_refusal(const char* old) {
     struct kstat st;
+    if (sys(NR_newfstatat, AT_FDCWD, old, &st, AT_SYMLINK_NOFOLLOW) != 0 || st.dev == 0 || is_refused(st.dev)) return;
+    for (int i = 0; i < REFUSED; i++)
+        if (refused_dev[i] == 0) {
+            refused_dev[i] = st.dev;
+            return;
+        }
+    refused_dev[refused_next++ % REFUSED] = st.dev;
+}
+
+void l2s_granted(void) {
+    for (int i = 0; i < REFUSED; i++) refused_dev[i] = 0;
+}
+
+long l2s_link(const char* old, const char* new, const struct kstat* known) {
+    char intermediate[PATH_MAX], final[PATH_MAX], next[PATH_MAX];
+    struct kstat own;
     int stored = 0;
-    long r = sys(NR_newfstatat, AT_FDCWD, old, &st, AT_SYMLINK_NOFOLLOW);
+    long r = known ? 0 : sys(NR_newfstatat, AT_FDCWD, old, &own, AT_SYMLINK_NOFOLLOW);
     if (r < 0) return r;
-    if ((st.mode & S_IFMT) == S_IFDIR) return -EPERM;
-    if (((st.mode & S_IFMT) == S_IFLNK && resolve_link(old, intermediate, final)) ||
+    const struct kstat* st = known ? known : &own;
+    if ((st->mode & S_IFMT) == S_IFDIR) return -EPERM;
+    if (((st->mode & S_IFMT) == S_IFLNK && resolve_link(old, intermediate, final)) ||
         resolve_member(old, intermediate, final)) {
         with_count(final, count_of(final) + 1, next);
         if ((r = sys(NR_renameat, AT_FDCWD, final, AT_FDCWD, next)) < 0) return r;
         sys(NR_unlinkat, AT_FDCWD, intermediate, 0, 0);
         if ((r = sys(NR_symlinkat, next, AT_FDCWD, intermediate, 0)) < 0) return r;
-    } else if ((st.mode & S_IFMT) == S_IFLNK) {
+    } else if ((st->mode & S_IFMT) == S_IFLNK) {
         /* A link to a symlink is a symlink with its target: moved into the store, a relative one would break. */
         if (read_link(old, next) < 0) return -EIO;
         return sys(NR_symlinkat, next, AT_FDCWD, new, 0);
     } else {
         char store[PATH_MAX], ino[24];
         long n = store_of(old, store);
-        format_unsigned(ino, st.ino);
+        format_unsigned(ino, st->ino);
         r = -EXDEV; /* no store: beside it, below */
         if (n > 0) {
             r = new_chain(old, store, n, ino, intermediate, final);

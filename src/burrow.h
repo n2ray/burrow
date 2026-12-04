@@ -311,7 +311,10 @@ long proc_statx(struct kstatx* stx);
 /* l2s.c */
 int l2s_stat(const char* host, struct kstat* st);
 int l2s_statx(const char* host, long flags, long mask, struct kstatx* stx);
-long l2s_link(const char* old, const char* new);
+long l2s_link(const char* old, const char* new, const struct kstat* st);
+int l2s_refused(const char* old, const char* new, struct kstat* st);
+void l2s_refusal(const char* old);
+void l2s_granted(void);
 long rename_as_root(const char* from, const char* to, long flags);
 long l2s_rename(const char* from, const char* to, long flags);
 long l2s_unlinked(const char* host);
