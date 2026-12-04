@@ -360,6 +360,11 @@ static void launch(long argc, char** argv, char** envp) {
     sys(NR_rt_sigprocmask, 2 /* SIG_SETMASK */, &none, 0, 8);
     /* Nor the app's umask (077): files made in the guest (apt's keyrings, /etc) must stay readable to its users. */
     sys(NR_umask, 022, 0, 0, 0);
+    /* Nor the CPU affinity of the app thread that started us (xdesx pins its X server's threads: the guest
+     * got 5 of 8 cores): every CPU, which the kernel narrows to what the app's cpuset allows. */
+    uint64_t every_cpu[16];
+    for (int c = 0; c < 16; c++) every_cpu[c] = ~0ull;
+    sys(122 /* NR_sched_setaffinity */, 0, sizeof(every_cpu), (long) every_cpu, 0);
 
     r = install_filter();
     if (r < 0) die("cannot install the seccomp filter", 0);
