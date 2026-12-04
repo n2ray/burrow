@@ -427,6 +427,79 @@ static long no_symlinks(const char* host, int follow, long extra) {
     return fd < 0 ? fd : 0;
 }
 
+/* Without openat2 a path through a symlink (Wine's dosdevices/c:, /lib) took the
+ * scan of its directories twice and the walk, every time. Remembered here, per
+ * directory of the path: its first symlink (the guest prefix @link bytes long,
+ * its inode and ctime) and what that symlink's own text makes of the prefix,
+ * @res (lexically: no symlink is trusted in it, see via_link()). Direct-mapped
+ * and read as dir_cache is. */
+#define LINK_CACHE 64
+struct link_entry {
+    uint32_t seq, length, link, res_length;
+    uint64_t dev, ino;
+    int64_t ctime[2];
+    char path[DIR_CACHE_PATH], res[DIR_CACHE_PATH];
+};
+static struct link_entry link_cache[LINK_CACHE];
+
+/* The length of the directory of the plain guest path @p (@n bytes), 0 if there is none to remember. */
+static long link_dir(const char* p, long n) {
+    if (n < 2 || p[n - 1] == '/' || !plain(p)) return 0;
+    long s = n - 1;
+    while (p[s] != '/') s--;
+    return s < DIR_CACHE_PATH ? s : 0;
+}
+
+/* @out: the guest path @guest with its first symlink replaced by its remembered
+ * resolution, if that symlink is still the one (one lstat). The walk resolves the
+ * symlink to that and goes on: the caller probes @out, which proves that nothing
+ * in it is a symlink (a chain of them, one repointed, shows there); else it walks. */
+static int via_link(const char* guest, char* out) {
+    long n = length_of(guest), d = link_dir(guest, n);
+    if (d == 0) return 0;
+    struct link_entry* e = &link_cache[dir_hash(guest, d) % LINK_CACHE];
+    uint32_t s = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+    if (s & 1) return 0;
+    long link = e->link, res = e->res_length;
+    uint64_t dev = e->dev, ino = e->ino;
+    int64_t c0 = e->ctime[0], c1 = e->ctime[1];
+    int hit = e->length == (uint32_t) d && link <= d && res < DIR_CACHE_PATH && memcmp(e->path, guest, d) == 0 &&
+              res + n - link < PATH_MAX;
+    if (hit) memcpy(out, e->res, res);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (!hit || __atomic_load_n(&e->seq, __ATOMIC_RELAXED) != s) return 0;
+    char prefix[DIR_CACHE_PATH + 1], host[PATH_MAX];
+    struct kstat st;
+    memcpy(prefix, guest, link);
+    prefix[link] = 0;
+    if (host_of(prefix, link, host) < 0 || sys(NR_newfstatat, AT_FDCWD, host, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+        (st.mode & S_IFMT) != S_IFLNK || st.dev != dev || st.ino != ino || st.times[4] != c0 || st.times[5] != c1)
+        return 0;
+    memcpy(out + res, guest + link, n - link + 1);
+    return 1;
+}
+
+/* Remembers for the directory of the plain guest path @path that its first
+ * symlink, @link bytes of it, with stat @st, has the text @res (a tidy path). */
+static void link_remember(const char* path, long link, const struct kstat* st, const char* res, long res_length) {
+    long d = link_dir(path, length_of(path));
+    if (d == 0 || link > d || res_length >= DIR_CACHE_PATH) return;
+    if (res_length == 1) res_length = 0; /* the root: "" and the tail's slash */
+    struct link_entry* e = &link_cache[dir_hash(path, d) % LINK_CACHE];
+    uint32_t s = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
+    if ((s & 1) || !__atomic_compare_exchange_n(&e->seq, &s, s + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    e->length = (uint32_t) d;
+    e->link = (uint32_t) link;
+    e->res_length = (uint32_t) res_length;
+    e->dev = st->dev;
+    e->ino = st->ino;
+    e->ctime[0] = st->times[4];
+    e->ctime[1] = st->times[5];
+    memcpy(e->path, path, d);
+    memcpy(e->res, res, res_length);
+    __atomic_store_n(&e->seq, s + 2, __ATOMIC_RELEASE);
+}
+
 /* to_host() of the absolute guest path @guest when the kernel resolves it
  * as we would: a plain path, no binding left to the kernel, no symlink.
  * -ELOOP if not. */
@@ -524,6 +597,7 @@ static long walk(const char* path, int follow, char* host, char* out) {
     int slash = rest_length > 1 && rest[rest_length - 1] == '/'; /* the last component must be a directory */
     if (slash) follow = 1;
     long n = 1, at = 0, links = 0;
+    struct kstat st;
     out[0] = '/';
     out[1] = 0;
     skip_prefix(path, length_of(path), rest, &rest_length, out, &n, &at);
@@ -570,7 +644,6 @@ static long walk(const char* path, int follow, char* host, char* out) {
             t = sys(NR_readlinkat, AT_FDCWD, host, target, PATH_MAX - 1);
             if (t == -ENOENT || t == -EINVAL) break;
         } else {
-            struct kstat st;
             r = sys(NR_newfstatat, AT_FDCWD, host, &st, AT_SYMLINK_NOFOLLOW);
             if (r == -ENOENT && binds_below(out, n)) continue; /* on the way to a kept path (-k) this root has no directory for */
             if (r < 0) return r;
@@ -580,6 +653,8 @@ static long walk(const char* path, int follow, char* host, char* out) {
         if (t != -EINVAL) {
             if (t < 0) return t;
             if (++links > 40) return -ELOOP;
+            long lk = n; /* the symlink's own length in path, if it is the first */
+            int lexical = links == 1 && memcmp(path, out, lk) == 0;
             target[t] = 0;
             long u = unhost(target, t);
             if (u == t && l2s_target(target)) {
@@ -614,6 +689,21 @@ static long walk(const char* path, int follow, char* host, char* out) {
                 if (up && !only_slashes(rest + a)) n = m, at = a;
             }
             out[n] = 0;
+            /* The first symlink of a plain path, in a directory of it: remembered with what its text makes of it. */
+            if (lexical && !last && no_openat2 && tail == length_of(path) - lk) {
+                char cand[PATH_MAX];
+                long w = rest_length - tail - at;
+                if (w >= 0 && n + 1 + w < PATH_MAX) {
+                    memcpy(cand, out, n);
+                    cand[n] = '/';
+                    memcpy(cand + n + 1, rest + at, w);
+                    cand[n + 1 + w] = 0;
+                    tidy(cand);
+                    long cn = length_of(cand);
+                    while (cn > 1 && cand[cn - 1] == '/') cand[--cn] = 0;
+                    if (plain(cand)) link_remember(path, lk, &st, cand, cn);
+                }
+            }
             /* What is left most often has no symlink (/lib -> usr/lib): try it whole. */
             long w = rest[0] == '/' ? 0 : n;
             memcpy(target, out, w);
@@ -810,7 +900,8 @@ long to_host(const char* guest, int follow, char* host, char* resolved) {
     }
     if (via_fd > 0) return to_host(from_fd, follow, host, resolved);
     uint64_t start = stats_start();
-    long r = probe(guest, follow, host, resolved);
+    char via[PATH_MAX];
+    long r = no_openat2 && via_link(guest, via) ? probe(via, follow, host, resolved) : probe(guest, follow, host, resolved);
     if (r != -ELOOP) {
         stats_step(STATS_PROBE, start);
         return r;
@@ -838,6 +929,8 @@ long host_fd(long dirfd, const char* path, int follow, char* host, long* fd) {
     r = host_of(guest, length_of(guest), host);
     if (r < 0) return r;
     if (no_openat2) {
+        char via[PATH_MAX];
+        if (via_link(guest, via) && direct(via)) host_of(via, length_of(via), host); /* too long: host stays guest's */
         r = no_symlinks_path(host, follow);
         if (r != -ELOOP) {
             stats_step(STATS_PROBE, start);
