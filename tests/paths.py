@@ -209,7 +209,7 @@ os.mkdir(d + "/sl")
 os.mkdir(d + "/sl/sub")
 open(d + "/sl/sub/t", "w").write("tgt")
 os.symlink("sub/t", d + "/sl/rl")
-os.link(d + "/sl/rl", d + "/sl/rl2")
+os.link(d + "/sl/rl", d + "/sl/rl2", follow_symlinks=False)  # ln -P: Python 3.14 follows by default
 ok(open(d + "/sl/rl").read() == "tgt" and open(d + "/sl/rl2").read() == "tgt", "link of a relative symlink: both resolve")
 ok(os.readlink(d + "/sl/rl2") == "sub/t", "link of a relative symlink: same target")
 os.system("cp -al %s/sl %s/sl-copy" % (d, d))
