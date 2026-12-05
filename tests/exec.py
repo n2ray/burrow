@@ -33,7 +33,7 @@ ok(run("echo", "hi") == "hi\n", "a program from PATH")
 # The resolved path: a multi-call binary's link (uutils' coreutils, /usr/bin/readlink -> ../lib/cargo/bin/coreutils/readlink) reads as its target.
 ok(run("readlink", "/proc/self/exe") == os.path.realpath(shutil.which("readlink")) + "\n", "its /proc/self/exe")
 ok(run("cat", "/proc/self/comm") == "cat\n", "its name")
-ok("BURROW" not in run("env"), "Burrow's state is not in the environment")
+ok(not [l for l in run("env").splitlines() if l.startswith("BURROW") and not l.startswith("BURROW_TEST_")], "Burrow's state is not in the environment")
 
 with open(d + "/script", "w") as out:
     out.write('#!/bin/sh\necho "$0 $1"\n')

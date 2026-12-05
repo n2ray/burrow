@@ -108,11 +108,14 @@ native library directory, so DroidNux ships it as `libburrow.so`.
 ## Use
 
 ```sh
-burrow -r ROOTFS [-b HOST[:GUEST]]... [-k GUEST]... [-w GUEST_DIR] [-d DNS_PORT] [-s STATS_FILE] [-x X86_INTERPRETER] [--] PROGRAM [ARG]...
+burrow -r ROOTFS [-b HOST[:GUEST]]... [-B HOST[:GUEST]]... [-k GUEST]... [-w GUEST_DIR] [-d DNS_PORT] [-s STATS_FILE] [-x X86_INTERPRETER] [--] PROGRAM [ARG]...
 ```
 
 - `-r ROOTFS`: the rootfs directory.
 - `-b HOST[:GUEST]`: a binding (`-b /dev -b /proc -b /sys` for most programs).
+  Below it the kernel resolves the path: an absolute symlink there points into the host (right for `/proc`'s magic links).
+- `-B HOST[:GUEST]`: a binding Burrow walks like the rootfs, for the guest's own files (a home): its absolute
+  symlinks are guest paths, and its faked hard links keep their chains in a hidden store at its root.
 - `-k GUEST`: what is at this guest path stays there in every root a process `chroot()`s or pivots into
   (bwrap's sandboxes): a driver outside the sandbox's tree and the host directories it loads from.
 - `-w GUEST_DIR`: the working directory (`/` by default).
