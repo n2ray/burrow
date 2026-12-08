@@ -61,6 +61,20 @@ def bind():
 ok(in_child(bind), "bind mount, its guest symlinks and hard links")
 ok(os.listdir(d + "/empty") == [], "the parent has no such binding")
 
+# A parent component after a binding is resolved in the guest.
+ok(os.path.realpath("/proc/..") == "/" and os.path.samefile("/proc/..", "/"), "/proc/.. is /")
+ok(os.path.samefile("/proc/self/../../etc", "/etc"), ".. out of a binding, deeper")
+
+
+def sibling_shm():
+    # XDesX binds /dev from the host and a separate directory at /dev/shm.
+    if mount(d + "/src", "/dev/shm") != 0:
+        return False
+    return os.path.samefile("/dev/shm", d + "/src") and os.path.samefile("/dev/pts/../shm", "/dev/shm")
+
+
+ok(in_child(sibling_shm), "/dev/pts/../shm and /dev/shm resolve to the separate shm binding")
+
 
 def unmount():
     return mount(d + "/src", d + "/empty") == 0 and libc.umount2((d + "/empty").encode(), 0) == 0 \
