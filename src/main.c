@@ -244,6 +244,7 @@ static void launch(long argc, char** argv, char** envp) {
     /* Before any path: Android may trap a syscall of ours (openat2), and the
      * handler turns that into ENOSYS instead of a death by SIGSYS. */
     install_handler();
+    dri_init();
     /* -k: what the guest finds at these paths now (a binding, or a directory
      * of the rootfs) is bound there again in every root it chroot()s or
      * pivots into. A GPU driver that lives outside the sandbox's tree, with
