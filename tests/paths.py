@@ -154,12 +154,35 @@ os.unlink(d + "/g")
 ok(open(d + "/h").read() == "n" and os.stat(d + "/h").st_nlink == 1, "unlink one link: the other stays")
 os.link(d + "/h", d + "/i")
 ok(open(d + "/i").read() == "n" and os.stat(d + "/h").st_nlink == 2, "a link of the remaining link")
-# Outside the rootfs (the tests' directory is a binding), the chain stays beside the file, not in the rootfs's store.
+# Outside the rootfs (the tests' directory is a binding), a chain made there stays beside the file, not in the rootfs's
+# store. Where the kernel makes real hard links (no android-sim: plain Linux), there is no chain at all.
+
+
+def store():
+    try:
+        return sorted(os.listdir("/.l2s"))  # the chains the rootfs keeps: there only where links are faked (a phone)
+    except OSError:
+        return []
+
+
+p = tempfile.mkdtemp()  # in the rootfs: a faked link keeps its chain in the store, a real one nowhere
+open(p + "/f", "w").close()
+before = store()
+os.link(p + "/f", p + "/g")
+faked = store() != before
+shutil.rmtree(p)
+kept = store()
 b = tempfile.mkdtemp(dir=os.path.dirname(os.path.abspath(__file__)))
 open(b + "/o", "w").write("bound")
 os.link(b + "/o", b + "/p")
+
+
+def chains():
+    return any(n.startswith(".l2s.") for n in os.listdir(b))
+
+
 ok(open(b + "/p").read() == "bound" and os.stat(b + "/o").st_nlink == 2, "link in a binding")
-ok(any(n.startswith(".l2s.") for n in os.listdir(b)), "link in a binding: its chain beside it")
+ok(chains() if faked else sorted(os.listdir(b)) == ["o", "p"], "link in a binding: its chain beside it")
 os.unlink(b + "/o")
 ok(open(b + "/p").read() == "bound" and os.stat(b + "/p").st_nlink == 1, "link in a binding: unlink one")
 ok(os.listdir(b) == ["p"], "link in a binding: one link left, a plain file again")
@@ -167,7 +190,8 @@ os.link(b + "/p", b + "/q")
 os.rename(b + "/q", b + "/r")
 os.link(b + "/p", b + "/s")
 os.unlink(b + "/p")
-ok(os.stat(b + "/r").st_nlink == 2 and any(n.startswith(".l2s.") for n in os.listdir(b)), "link in a binding: two left, still a chain")
+ok(os.stat(b + "/r").st_nlink == 2 and (chains() if faked else sorted(os.listdir(b)) == ["r", "s"]) and store() == kept,
+   "link in a binding: two left, still a chain")
 os.unlink(b + "/s")
 ok(sorted(os.listdir(b)) == ["r"] and open(b + "/r").read() == "bound", "link in a binding: renamed, then one left")
 # Linked into another directory, which then drops it (a local clone, then its gc): the original is a file again.
