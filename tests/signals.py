@@ -1,8 +1,10 @@
 # Signals: SIGSYS, which Burrow's traps need, never ends up blocked.
 import ctypes
+import errno
 import os
 import signal
 import sys
+import time
 
 fails = 0
 
@@ -48,6 +50,69 @@ if pid == 0:
 status = os.waitpid(pid, 0)[1]
 ok(os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0,
    "a mask with SIGSYS from a signal frame (FEX's handler) leaves SIGSYS unblocked, the rest blocked")
+
+
+class Timespec(ctypes.Structure):
+    _fields_ = [("sec", ctypes.c_long), ("nsec", ctypes.c_long)]
+
+
+def masked_wait(name):
+    # The alarm handler must return through rt_sigreturn with SIGSYS still available.
+    signal.signal(signal.SIGALRM, lambda *args: None)
+    mask = ctypes.create_string_buffer(128)
+    libc.sigfillset(mask)
+    libc.sigdelset(mask, signal.SIGALRM)
+    timeout = Timespec(5, 0)
+    if name.startswith("epoll_"):
+        fd = libc.epoll_create1(0)
+        if fd < 0:
+            os._exit(1)
+        events = ctypes.create_string_buffer(16)
+    # Repeat in case the child is descheduled between arming the timer and entering the wait.
+    signal.setitimer(signal.ITIMER_REAL, 0.1, 0.1)
+    if name == "sigsuspend":
+        result = libc.sigsuspend(mask)
+    elif name == "ppoll":
+        result = libc.ppoll(None, 0, ctypes.byref(timeout), mask)
+    elif name == "pselect":
+        result = libc.pselect(0, None, None, None, ctypes.byref(timeout), mask)
+    elif name == "epoll_pwait":
+        result = libc.epoll_pwait(fd, events, 1, 5000, mask)
+    else:
+        # arm64 __NR_epoll_pwait2; exercise the syscall even on older glibc.
+        result = libc.syscall(441, fd, events, 1, ctypes.byref(timeout), mask, 8)
+    error = ctypes.get_errno()
+    if name == "epoll_pwait2" and result == -1 and error == errno.ENOSYS:
+        os._exit(77)
+    os._exit(0 if result == -1 and error == errno.EINTR else 1)
+
+
+def check_masked_wait(name):
+    pid = os.fork()
+    if pid == 0:
+        masked_wait(name)
+    deadline = time.monotonic() + 8
+    while True:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            code = os.waitstatus_to_exitcode(status)
+            if name == "epoll_pwait2" and code == 77:
+                print("SKIP epoll_pwait2 returned ENOSYS")
+            else:
+                ok(code == 0, name + " with SIGSYS in the wait mask returns EINTR"
+                   + ("" if code == 0 else " (child status %d)" % code))
+            return
+        if time.monotonic() >= deadline:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            ok(False, name + " timed out after 8 s")
+            return
+        time.sleep(0.02)
+
+
+for name in ("sigsuspend", "ppoll", "pselect", "epoll_pwait", "epoll_pwait2"):
+    check_masked_wait(name)
+
 # The calls that wait are still interrupted by a signal: an open() of a FIFO, a recvfrom() on an empty socket.
 import socket
 import tempfile
