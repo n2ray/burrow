@@ -175,13 +175,23 @@ page = next(int(line.split("-")[0], 16) for line in open("/proc/self/maps") if l
 libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
 ok(libc.mprotect(page, os.sysconf("SC_PAGE_SIZE"), 0x01000007) == 0, "mprotect of an executable stack")
 
-# The guest's mounts: / first, the bindings at their guest paths, nothing of Android's own.
+# The guest's mounts: / first, each binding at its guest path, and the host's mounts below a binding
+# (/dev/pts, /sys/fs/cgroup) - never one of the phone's own. A vendor session binds Android's
+# /system, /system_ext, /product, /vendor and /apex for Qualcomm's driver: the bindings are the
+# guest's, at their top-level paths. What the phone then mounts inside them - the overlay
+# directories, the apex modules, the firmware partitions - is the phone's own layering, not the
+# guest's filesystems, and must not be listed.
 info = [line.split() for line in open("/proc/self/mountinfo")]
 points = [fields[4] for fields in info]
 ids = {fields[0] for fields in info}
 ok(points[0] == "/" and info[0][3] == "/", "mountinfo: / first, whole")
-ok("/proc" in points and "/dev" in points and not any(p.startswith(("/apex", "/system", "/vendor")) for p in points),
-   "mountinfo: the bindings, no Android partitions")
+ok("/proc" in points and "/dev" in points
+   and not any(p.startswith(("/system/", "/system_ext/", "/product/", "/vendor/", "/apex/")) for p in points),
+   "mountinfo: the bindings, nothing the phone mounts inside them")
+# Under /dev: the host's own filesystems (pts, shm, mqueue, a bind of the session's), never
+# Android's - its binder, USB gadgets and cgroup controllers are filesystems of Android's.
+dev = {fields[fields.index("-") + 1] for fields in info if fields[4].startswith("/dev/")}
+ok(not dev & {"binder", "functionfs", "cgroup"}, "mountinfo: under /dev, no Android filesystem")
 ok(all(fields[1] in ids for fields in info[1:]), "mountinfo: every parent listed")
 mounts = [line.split()[1] for line in open("/proc/mounts")]
 ok(mounts == points, "mounts lists the same")
