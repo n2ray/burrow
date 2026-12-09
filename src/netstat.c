@@ -84,7 +84,8 @@ static uint32_t align4(uint32_t n) { return (n + 3) & ~3u; }
 
 /* A row of the table all the guest's processes share: a file in the rootfs'
  * /run, appended to by bind(), connect() and accept() and read by a dump. One
- * line per endpoint: "pid fd family local_hex port remote_hex port state inode". */
+ * line per endpoint: "pid fd family local_hex port remote_hex port state inode",
+ * the addresses in network order (put_bytes) and in /proc/net's when written. */
 struct row {
     int pid, fd, family, state;
     uint32_t lport, rport;
@@ -136,6 +137,17 @@ static char* put_address(char* at, const uint8_t* a, int size) {
     return at;
 }
 
+/* @a (@size bytes) as the table holds it: network order, so the same address read back is the same
+ * bytes. /proc/net's own order is put_address()'s, applied when a row is written out. */
+static char* put_bytes(char* at, const uint8_t* a, int size) {
+    static const char digits[] = "0123456789ABCDEF";
+    for (int i = 0; i < size; i++) {
+        *at++ = digits[a[i] >> 4];
+        *at++ = digits[a[i] & 15];
+    }
+    return at;
+}
+
 /* Appends one endpoint of @fd to the shared table: its local address and port,
  * and the peer's (none: a listening socket, TCP_LISTEN). Errors are ignored -
  * /proc/net is worth no failure of the call that got here. */
@@ -170,11 +182,11 @@ void netstat_add(long fd, const void* remote, uint32_t rport) {
     *at++ = ' ';
     at = format_unsigned(at, (unsigned long) family);
     *at++ = ' ';
-    at = put_address(at, address, size);
+    at = put_bytes(at, address, size);
     *at++ = ' ';
     at = format_unsigned(at, (unsigned long) lport);
     *at++ = ' ';
-    at = put_address(at, peer, size);
+    at = put_bytes(at, peer, size);
     *at++ = ' ';
     at = format_unsigned(at, (unsigned long) rport);
     *at++ = ' ';
