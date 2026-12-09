@@ -6,6 +6,8 @@ import signal
 import sys
 import time
 
+from lib import harness
+
 fails = 0
 
 
@@ -13,6 +15,9 @@ def ok(cond, what):
     global fails
     print(("ok   " if cond else "FAIL ") + what)
     fails += not cond
+
+
+harness.expire(60)  # the test takes 1.3 s; a wait a signal never interrupts must not hold the suite
 
 
 libc = ctypes.CDLL(None, use_errno=True)
@@ -44,7 +49,7 @@ def frame_mask():
     os._exit(0 if signal.SIGUSR2 in blocked and signal.SIGSYS not in blocked else 1)
 
 
-pid = os.fork()
+pid = harness.fork()
 if pid == 0:
     frame_mask()
 status = os.waitpid(pid, 0)[1]
@@ -88,7 +93,7 @@ def masked_wait(name):
 
 
 def check_masked_wait(name):
-    pid = os.fork()
+    pid = harness.fork()
     if pid == 0:
         masked_wait(name)
     deadline = time.monotonic() + 8
@@ -119,7 +124,7 @@ import tempfile
 
 
 def interrupted(wait):
-    pid = os.fork()
+    pid = harness.fork()
     if pid == 0:
         signal.signal(signal.SIGALRM, lambda *a: os._exit(0))
         signal.setitimer(signal.ITIMER_REAL, 0.3)

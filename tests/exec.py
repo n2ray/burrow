@@ -6,6 +6,8 @@ import subprocess
 import sys
 import tempfile
 
+from lib import harness
+
 fails = 0
 
 
@@ -13,6 +15,9 @@ def ok(cond, what):
     global fails
     print(("ok   " if cond else "FAIL ") + what)
     fails += not cond
+
+
+harness.expire(30)  # the test takes 0.1 s
 
 
 def run(*argv, **kw):
@@ -69,19 +74,21 @@ except OSError as e:
 if out.startswith("x86-interp"):
     ok(out == "x86-interp %s/x86 name arg exec_fd=%s/x86\n" % (d, d), "an x86 program: interpreter, file, argv[0], AT_EXECFD")
 
-pid = os.fork()
+pid = harness.fork()
 if pid == 0:
     os.execve("/bin/sh", ["sh", "-c", 'exit "$CODE"'], {"CODE": "7"})
 ok(os.waitpid(pid, 0)[1] >> 8 == 7, "execve with an environment")
 
 r, w = os.pipe()
-pid = os.fork()
+pid = harness.fork()
 if pid == 0:
+    # The ends this process does not use: the read end, which the output is read from here.
     os.close(r)
     os.dup2(w, 1)
     os.execve(os.open("/bin/echo", os.O_RDONLY), ["echo", "fd"], {})
-os.close(w)
+os.close(w)  # then this read sees the end of the pipe if the child dies before it writes
 ok(os.read(r, 100) == b"fd\n", "fexecve (execveat on an fd)")
+os.close(r)
 os.waitpid(pid, 0)
 
 # Deep process trees exec in turn

@@ -7,6 +7,8 @@ import shutil
 import sys
 import tempfile
 
+from lib import harness
+
 fails = 0
 
 
@@ -24,6 +26,7 @@ def error_of(f):
     return 0
 
 
+harness.expire(30)  # the test takes 0.1 s
 d = tempfile.mkdtemp(prefix="burrow-ids.")
 os.chmod(d, 0o777)
 ok(os.getuid() == 0 and os.geteuid() == 0 and os.getgid() == 0, "root")
@@ -40,8 +43,9 @@ ok(error_of(lambda: os.chown(d + "/root-file", 1000, 1000)) == 0, "chown")
 ok(ctypes.CDLL(None, use_errno=True).prctl(8, 1, 0, 0, 0) == 0, "prctl(PR_SET_KEEPCAPS)")
 
 r, w = os.pipe()
-pid = os.fork()
+pid = harness.fork()
 if pid == 0:
+    # The ends this process does not use: the read end of the pipe its checks go to.
     os.close(r)
     out = []
 
@@ -71,12 +75,13 @@ while True:
     if not b:
         break
     child += b
-os.waitpid(pid, 0)
 for line in child.decode().splitlines():
     ok(line.startswith("ok"), "child: " + line[5:])
+# A child that died before its checks wrote them leaves no FAIL line of its own: its status says so.
+ok(os.waitpid(pid, 0)[1] == 0, "the child ran its checks")
 
 # The saved set-uid: a set-uid program is allowed back to its owner
-pid = os.fork()
+pid = harness.fork()
 if pid == 0:
     os.setresuid(1000, 1000, 0)
     os.setuid(0)

@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 
+from lib import harness
+
 if not os.path.exists('/dev/dri/renderD128') or not os.path.exists('/dev/kgsl-3d0'):
     print('SKIP DRI: run tools/check-dri.sh with the KGSL fixture')
     sys.exit(0)
@@ -16,6 +18,7 @@ if not os.path.exists('/dev/dri/renderD128') or not os.path.exists('/dev/kgsl-3d
 libc = C.CDLL(None, use_errno=True)
 libc.syscall.restype = C.c_long
 fails = 0
+harness.expire(30)  # the test takes 0.1 s
 
 
 def ok(condition, label):
@@ -68,7 +71,7 @@ old = os.getcwd()
 os.chdir('/dev/dri')
 ok(identity(os.stat('renderD128')), 'relative cwd stat')
 os.chdir(old)
-pid = os.fork()
+pid = harness.fork()
 if pid == 0:
     os._exit(0 if identity(os.fstat(fd)) else 1)
 ok(os.waitpid(pid, 0)[1] == 0, 'fork preserves identity')

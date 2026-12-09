@@ -5,6 +5,8 @@ import os
 import sys
 import tempfile
 
+from lib import harness
+
 libc = C.CDLL(None, use_errno=True)
 libc.syscall.restype = C.c_long
 fails = 0
@@ -24,6 +26,7 @@ def compare(first, second, pid=None):
     return result, C.get_errno()
 
 
+harness.expire(30)  # the test takes 0.1 s
 with tempfile.TemporaryFile() as original:
     fd = original.fileno()
     dup = os.dup(fd)
@@ -50,27 +53,33 @@ with tempfile.TemporaryFile() as original:
     reused = os.dup2(independent, dup)
     result, error = compare(fd, reused)
     ok(result > 0 or (not available and result == -1 and error in unsupported), 'fd reuse is not equality')
-    child = os.fork()
+    child = harness.fork()
     if child == 0:
         result, error = compare(fd, independent)
         os._exit(0 if result > 0 or (not available and result == -1 and error in unsupported) else 1)
     ok(os.waitpid(child, 0)[1] == 0, 'fork keeps independent descriptions distinct')
     ready_r, ready_w = os.pipe()
     release_r, release_w = os.pipe()
-    child = os.fork()
+    child = harness.fork()
     if child == 0:
+        # The ends this process does not use: the read end of ready and the write end of release. A
+        # parent that dies then closes release, so this read sees the end of the pipe, not a byte
+        # that will never come.
+        os.close(ready_r)
         os.close(release_w)
         os.write(ready_w, b'x')
         os.read(release_r, 1)
         os._exit(0)
-    os.close(release_r)
-    os.read(ready_r, 1)
-    result, error = compare(fd, fd, child)
-    ok(result == 0 or (result == -1 and error in unsupported), 'cross-process kcmp uses host or reports error')
-    os.close(release_w)
-    os.waitpid(child, 0)
-    os.close(ready_r)
     os.close(ready_w)
+    os.close(release_r)
+    try:
+        os.read(ready_r, 1)  # a child that died above ends this read instead of holding the test
+        result, error = compare(fd, fd, child)
+        ok(result == 0 or (result == -1 and error in unsupported), 'cross-process kcmp uses host or reports error')
+    finally:
+        os.close(release_w)  # what the child waits for: the last write end of release
+        os.waitpid(child, 0)
+        os.close(ready_r)
     os.close(reused)
     os.close(independent)
 sys.exit(bool(fails))

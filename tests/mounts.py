@@ -7,6 +7,8 @@ import shutil
 import sys
 import tempfile
 
+from lib import harness
+
 fails = 0
 
 
@@ -14,6 +16,9 @@ def ok(cond, what):
     global fails
     print(("ok   " if cond else "FAIL ") + what)
     fails += not cond
+
+
+harness.expire(60)  # the test takes 0.1 s; a mount or bwrap that never returns must not hold the suite
 
 
 libc = ctypes.CDLL(None, use_errno=True)
@@ -27,7 +32,7 @@ def mount(source, target, fstype=None, flags=MS_BIND):
 
 def in_child(f):
     """f() in a forked child; whether it returned true."""
-    pid = os.fork()
+    pid = harness.fork()
     if pid == 0:
         try:
             good = f()
@@ -87,7 +92,7 @@ ok(in_child(unmount), "umount2 drops the binding")
 def child_sees():
     if mount(d + "/src", d + "/empty") != 0:
         return False
-    pid = os.fork()
+    pid = harness.fork()
     if pid == 0:
         os.execv("/bin/sh", ["sh", "-c", "test \"$(cat %s/empty/sub/file)\" = bound" % d])
     return os.waitpid(pid, 0)[1] == 0
