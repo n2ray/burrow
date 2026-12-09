@@ -8,7 +8,6 @@
 
 #include "burrow.h"
 
-#define NR_uname 160
 #define NR_sysinfo 179
 #define NR_clock_gettime 113
 #define NR_sched_getaffinity 123
@@ -64,8 +63,11 @@ static void uname_line(struct text* t, int field) {
         put(t, u.release);
         put(t, " (burrow@android) ");
         put(t, u.version);
+    } else if (field == 2) {
+        /* The guest's, as uname() gives it: /etc/hostname read at launch. */
+        put(t, cfg.hostname[0] ? cfg.hostname : u.nodename);
     } else {
-        put(t, field == 1 ? u.release : u.nodename);
+        put(t, u.release);
     }
     put(t, "\n");
 }

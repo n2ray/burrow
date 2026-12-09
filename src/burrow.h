@@ -52,7 +52,7 @@ enum {
     NR_readlinkat = 78, NR_newfstatat = 79, NR_fstat = 80, NR_utimensat = 88, NR_exit_group = 94,
     NR_tgkill = 131, NR_sigaltstack = 132, NR_rt_sigaction = 134, NR_rt_sigprocmask = 135, NR_rt_sigreturn = 139,NR_setregid = 143, NR_setgid = 144,
     NR_setreuid = 145, NR_setuid = 146, NR_setresuid = 147, NR_getresuid = 148, NR_setresgid = 149,
-    NR_getresgid = 150, NR_setfsuid = 151, NR_setfsgid = 152, NR_getgroups = 158, NR_setgroups = 159, NR_umask = 166, NR_prctl = 167,
+    NR_getresgid = 150, NR_uname = 160, NR_setfsuid = 151, NR_setfsgid = 152, NR_getgroups = 158, NR_setgroups = 159, NR_umask = 166, NR_prctl = 167,
     NR_getpid = 172, NR_getuid = 174, NR_geteuid = 175, NR_getgid = 176, NR_getegid = 177, NR_gettid = 178,
     NR_socket = 198, NR_bind = 200, NR_connect = 203, NR_getsockname = 204, NR_getpeername = 205, NR_sendto = 206, NR_recvfrom = 207, NR_getsockopt = 209, NR_sendmsg = 211, NR_munmap = 215, NR_execve = 221, NR_mmap = 222, NR_mprotect = 226,
     NR_kcmp = 272, NR_renameat2 = 276, NR_seccomp = 277, NR_execveat = 281, NR_statx = 291, NR_openat2 = 437,
@@ -210,6 +210,7 @@ struct config {
     char ipc[512];           /* SysV IPC's directory, a host path: in the first root, which chroot() keeps */
     char x86[512];           /* the x86 programs' interpreter (-x, FEX), a guest path; empty if none */
     long exec_fd;            /* the program's open file for the interpreter (AT_EXECFD), -1 if none */
+    char hostname[65];       /* the guest's /etc/hostname at launch, uname()'s nodename; empty for the kernel's */
 };
 
 extern struct config cfg;
@@ -309,6 +310,16 @@ void stats_step(int step, uint64_t start);
 
 /* sysv.c */
 long emulate_sysv(long nr, const uint64_t* x);
+
+/* netlink.c: route sockets Android refuses (bind(), RTM_GETLINK) answered by
+ * Burrow. Each takes the real call's result @r and returns the guest's. */
+long netlink_bind(long fd, long r);
+long netlink_send(long fd, const void* buf, long n, long r);
+long netlink_sendmsg(long fd, const void* iov, size_t count, long r);
+void netlink_name(char* addr, uint32_t length, int self); /* our socket's name as a netlink address */
+/* trap.c: the process unshared a network namespace of its own, pretended (do_unshare()): netlink
+ * requests that would change it are not made, only acknowledged. */
+int network_pretends(void);
 
 /* procfs.c: the files of /proc that Android refuses, made up. */
 int proc_file(const char* host); /* its index, -1 if none */

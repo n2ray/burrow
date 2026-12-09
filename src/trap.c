@@ -24,7 +24,7 @@ static const uint16_t trapped[] = {
     NR_openat, NR_readlinkat, NR_getdents64, NR_newfstatat, NR_fstat, NR_utimensat, NR_rt_sigaction, NR_rt_sigprocmask,
     NR_rt_sigreturn, NR_rt_sigsuspend,
     NR_setregid, NR_setgid, NR_setreuid, NR_setuid, NR_setresuid, NR_getresuid, NR_setresgid, NR_getresgid,
-    NR_setfsuid, NR_setfsgid, NR_getgroups, NR_setgroups, NR_getuid, NR_geteuid, NR_getgid, NR_getegid, NR_bind, NR_connect,
+    NR_setfsuid, NR_setfsgid, NR_getgroups, NR_setgroups, NR_uname, NR_getuid, NR_geteuid, NR_getgid, NR_getegid, NR_bind, NR_connect,
     NR_execve, NR_renameat2, NR_execveat, NR_statx, NR_openat2, NR_faccessat2, NR_fchmodat2, NR_sendmsg,
     NR_recvfrom, NR_getsockname, NR_getpeername, NR_shmget, NR_shmctl, NR_shmat, NR_shmdt, NR_chroot,
     NR_semget, NR_semctl, NR_semtimedop, NR_semop, NR_msgget, NR_msgctl, NR_msgrcv, NR_msgsnd,
@@ -757,46 +757,12 @@ static long do_sendmsg(long fd, const struct kmsghdr* m, long flags) {
 /* A network namespace of its own, pretended like the others (see do_unshare()):
  * the host's loopback stays, already up. bwrap --unshare-net (Glycin's image
  * loaders, behind every GTK file manager) brings "lo" up over a route netlink
- * socket, which Android refuses an app to bind or send on: in such a process
- * both succeed, and its requests are acknowledged. exec() forgets it. */
+ * socket, which Android refuses an app to bind or send on: netlink.c answers
+ * those, and in a pretended namespace it only acknowledges the requests that
+ * would change it. exec() forgets it. */
 static int own_network;
-#define AF_NETLINK 16
-#define NLMSG_ERROR 2
-#define NLM_F_ACK 4
-/* ponytail: one request at a time, per process: bwrap's is the only caller known. A table by fd if two threads ever do this. */
-static struct {
-    long fd;
-    uint32_t request[4]; /* its nlmsghdr: length, type and flags, sequence, port */
-} netlink_ack = {-1, {0}};
 
-static int to_netlink(const char* address, long length) {
-    return own_network && address != 0 && length >= 2 && *(const uint16_t*) address == AF_NETLINK;
-}
-
-static long netlink_bind(const uint64_t* x) {
-    long r = sys(NR_bind, x[0], x[1], x[2], 0);
-    return r == -EACCES ? 0 : r;
-}
-
-static long netlink_send(const uint64_t* x) {
-    long r = sys6(NR_sendto, (long) x[0], (long) x[1], (long) x[2], (long) x[3], (long) x[4], (long) x[5]);
-    const uint32_t* request = (const uint32_t*) x[1];
-    if (r != -EACCES || request == 0 || x[2] < 16 || !((request[1] >> 16) & NLM_F_ACK)) return r;
-    netlink_ack.fd = (long) x[0];
-    memcpy(netlink_ack.request, request, 16);
-    return (long) x[2];
-}
-
-/* The kernel's answer to a request that was carried out: NLMSG_ERROR with error 0 and the request's header. */
-static long netlink_receive(const uint64_t* x) {
-    uint32_t answer[9] = {36, NLMSG_ERROR, netlink_ack.request[2], netlink_ack.request[3], 0};
-    memcpy(answer + 5, netlink_ack.request, 16);
-    netlink_ack.fd = -1;
-    long n = x[2] < sizeof(answer) ? (long) x[2] : (long) sizeof(answer);
-    if (x[1] == 0) return -EFAULT;
-    memcpy((void*) x[1], answer, (unsigned long) n);
-    return n;
-}
+int network_pretends(void) { return own_network; }
 
 static long send_to(const uint64_t* x, const char* to, long to_length) {
     long fd = (long) x[0], size = (long) x[2], flags = (long) x[3];
@@ -810,7 +776,6 @@ static long send_to(const uint64_t* x, const char* to, long to_length) {
 static long do_sendto(const uint64_t* x) {
     char un[110];
     long un_length, dir;
-    if (to_netlink((const char*) x[4], (long) x[5])) return netlink_send(x);
     if (dns_address((const char*) x[4], (long) x[5], un)) return send_to(x, un, 16);
     long r = socket_address((const char*) x[4], (long) x[5], 1, un, &un_length, &dir);
     if (r < 0) return r;
@@ -823,7 +788,6 @@ static long do_sendto(const uint64_t* x) {
 /* recvfrom(): answers of the DNS proxy come from the nameserver, else
  * resolvers (glibc's, c-ares) drop them. */
 static long do_recvfrom(const uint64_t* x) {
-    if (netlink_ack.fd >= 0 && netlink_ack.fd == (long) x[0]) return netlink_receive(x);
     /* Without waiting first; MSG_WAITALL would take a part of what it is to wait for. */
     long r;
     if (x[3] & MSG_WAITALL) {
@@ -836,6 +800,8 @@ static long do_recvfrom(const uint64_t* x) {
             r = waiting(NR_recvfrom, (long) x[0], (long) x[1], (long) x[2], (long) x[3], (long) x[4], (long) x[5]);
     }
     char* from = (char*) x[4];
+    /* An answer of netlink.c's comes from the kernel, not from our socket's name. */
+    if (r >= 0 && from != 0 && x[5] != 0 && *(const uint32_t*) x[5] == 12) netlink_name(from, 12, 0);
     if (r < 0 || cfg.dns_port == 0 || from == 0 || x[5] == 0 || *(const uint32_t*) x[5] < 8 ||
         *(const uint16_t*) from != AF_INET)
         return r;
@@ -864,6 +830,8 @@ static long do_sockname(long nr, long fd, char* addr, uint32_t* length) {
         }
     }
     if (length == 0) return -EFAULT;
+    /* One of netlink.c's sockets: its name as the netlink address the guest bound. */
+    netlink_name(a, n, nr == NR_getsockname);
     memcpy(addr, a, *length < n ? *length : n);
     *length = n;
     return 0;
@@ -1944,11 +1912,14 @@ static long emulate(long nr, const uint64_t* x) {
         dirfd = AT_FDCWD;
         ON_HOST(!(x[2] & IN_DONT_FOLLOW), sys(NR_inotify_add_watch, x[0], host, x[2], 0));
     case NR_bind:
-        if (to_netlink((const char*) x[1], (long) x[2])) return netlink_bind(x);
-        /* fall through */
-    case NR_connect: return do_socket_path(nr, (long) x[0], (const char*) x[1], (long) x[2]);
-    case NR_sendmsg: return do_sendmsg((long) x[0], (const struct kmsghdr*) x[1], (long) x[2]);
-    case NR_sendto: return do_sendto(x);
+    case NR_connect:
+        return netlink_bind((long) x[0], do_socket_path(nr, (long) x[0], (const char*) x[1], (long) x[2]));
+    case NR_sendmsg: {
+        const struct kmsghdr* m = (const struct kmsghdr*) x[1];
+        long r = do_sendmsg((long) x[0], m, (long) x[2]);
+        return r >= 0 || m == 0 ? r : netlink_sendmsg((long) x[0], m->iov, m->iovlen, r);
+    }
+    case NR_sendto: return netlink_send((long) x[0], (const void*) x[1], (long) x[2], do_sendto(x));
     case NR_recvfrom: return do_recvfrom(x);
     case NR_getsockname:
     case NR_getpeername: return do_sockname(nr, (long) x[0], (char*) x[1], (uint32_t*) x[2]);
@@ -2006,6 +1977,13 @@ static long emulate(long nr, const uint64_t* x) {
         memcpy(cfg.groups, (const uint32_t*) x[1], size * sizeof(uint32_t));
         cfg.group_count = (int) size;
         return 0;
+    }
+
+    case NR_uname: {
+        /* Android's is "localhost": the guest's own name, as a system set up from /etc/hostname at boot. */
+        long r = sys(NR_uname, x[0], 0, 0, 0);
+        if (r == 0 && cfg.hostname[0]) memcpy((char*) x[0] + 65, cfg.hostname, sizeof(cfg.hostname));
+        return r;
     }
 
     case NR_lseek:
