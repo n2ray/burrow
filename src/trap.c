@@ -28,6 +28,7 @@ static const uint16_t trapped[] = {
     NR_execve, NR_renameat2, NR_execveat, NR_statx, NR_openat2, NR_faccessat2, NR_fchmodat2, NR_sendmsg,
     NR_recvfrom, NR_getsockname, NR_getpeername, NR_shmget, NR_shmctl, NR_shmat, NR_shmdt, NR_chroot,
     NR_semget, NR_semctl, NR_semtimedop, NR_semop, NR_msgget, NR_msgctl, NR_msgrcv, NR_msgsnd,
+    NR_kcmp,
     NR_clone3, /* ENOSYS, as under Android: CLONE_CLEAR_SIGHAND would drop our handler */
     117 /* ptrace: a guest tracer must not attach, see emulate() */,
     NR_mount, NR_umount2, NR_unshare, 41 /* pivot_root */,
@@ -394,6 +395,7 @@ static int on_shared_storage(uint32_t major, uint32_t minor) {
 
 static void fake_stat(long r, struct kstat* st) {
     if (r != 0) return;
+    if (kgsl_device(st->mode, st->rdev)) st->rdev = (226u << 8) | 128u;
     if (on_shared_storage((st->dev >> 8) & 0xfff, (st->dev & 0xff) | ((st->dev >> 12) & 0xfff00)))
         st->uid = cfg.real_uid, st->gid = cfg.real_gid;
     fake_owner(&st->uid, &st->gid);
@@ -401,6 +403,7 @@ static void fake_stat(long r, struct kstat* st) {
 
 static void fake_statx(long r, struct kstatx* stx) {
     if (r != 0) return;
+    dri_statx(stx);
     uint32_t uid = (stx->mask & STATX_UID) ? stx->uid : ~0u;
     uint32_t gid = (stx->mask & STATX_GID) ? stx->gid : ~0u;
     if (on_shared_storage(stx->dev_major, stx->dev_minor)) uid = cfg.real_uid, gid = cfg.real_gid;
@@ -576,7 +579,7 @@ static long statx_host(long dirfd, const char* path, int follow, long flags, lon
 static long do_statx(long dirfd, const char* path, long flags, long mask, struct kstatx* stx) {
     long r;
     if (empty(path) && (flags & AT_EMPTY_PATH)) {
-        r = sys6(NR_statx, dirfd, (long) path, flags, mask, (long) stx, 0);
+        r = sys6(NR_statx, dirfd, (long) path, flags, mask | 1 /* STATX_TYPE */, (long) stx, 0);
     } else {
         char host[PATH_MAX];
         long nofollow = (flags & ~AT_EMPTY_PATH) | AT_SYMLINK_NOFOLLOW;
@@ -584,7 +587,7 @@ static long do_statx(long dirfd, const char* path, long flags, long mask, struct
         if (r == -EACCES && proc_file(host) >= 0) r = proc_statx(stx);
         if (r == 0 && (stx->mode & S_IFMT) == S_IFLNK && !l2s_statx(host, nofollow, mask, stx) &&
             !(flags & AT_SYMLINK_NOFOLLOW))
-            r = statx_host(dirfd, path, 1, flags, mask, host, stx);
+            r = statx_host(dirfd, path, 1, flags, mask | 1 /* STATX_TYPE */, host, stx);
     }
     fake_statx(r, stx);
     return r;
@@ -941,12 +944,8 @@ static long do_interface(const uint64_t* x) {
 static long do_drm_version(const uint64_t* x) {
     long r = sys(NR_ioctl, x[0], x[1], x[2], 0);
     if (r != -25 /* ENOTTY */ && r != -EINVAL) return r;
-    char link[32] = "/proc/self/fd/", target[32];
-    format_unsigned(link + 14, (unsigned long) (int) x[0]);
-    long n = sys(NR_readlinkat, AT_FDCWD, link, target, sizeof(target) - 1);
-    if (n < 0) return r;
-    target[n] = 0;
-    if (!same(target, "/dev/kgsl-3d0")) return r;
+    struct kstat st;
+    if (sys(NR_fstat, x[0], &st, 0, 0) < 0 || !kgsl_device(st.mode, st.rdev)) return r;
     struct drm_version {
         int major, minor, patchlevel;
         size_t name_length;
@@ -1791,6 +1790,7 @@ static long emulate(long nr, const uint64_t* x) {
         uint64_t y[4] = {x[0], x[1], how->flags, how->mode};
         return emulate(NR_openat, y);
     }
+    case NR_kcmp: return do_kcmp(x);
     case NR_getdents64: {
         long r;
         do r = sys(NR_getdents64, x[0], x[1], x[2], 0);

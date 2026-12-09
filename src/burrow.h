@@ -55,7 +55,7 @@ enum {
     NR_getresgid = 150, NR_setfsuid = 151, NR_setfsgid = 152, NR_getgroups = 158, NR_setgroups = 159, NR_umask = 166, NR_prctl = 167,
     NR_getpid = 172, NR_getuid = 174, NR_geteuid = 175, NR_getgid = 176, NR_getegid = 177, NR_gettid = 178,
     NR_socket = 198, NR_bind = 200, NR_connect = 203, NR_getsockname = 204, NR_getpeername = 205, NR_sendto = 206, NR_recvfrom = 207, NR_getsockopt = 209, NR_sendmsg = 211, NR_munmap = 215, NR_execve = 221, NR_mmap = 222, NR_mprotect = 226,
-    NR_renameat2 = 276, NR_seccomp = 277, NR_execveat = 281, NR_statx = 291, NR_openat2 = 437,
+    NR_kcmp = 272, NR_renameat2 = 276, NR_seccomp = 277, NR_execveat = 281, NR_statx = 291, NR_openat2 = 437,
     NR_clone = 220, NR_clone3 = 435, NR_faccessat2 = 439, NR_fchmodat2 = 452, NR_process_vm_readv = 270,
     NR_set_robust_list = 99, NR_get_robust_list = 100, NR_umount2 = 39, NR_mount = 40, NR_unshare = 97, NR_open_tree = 428, NR_move_mount = 429, NR_fsopen = 430,
     NR_fsconfig = 431, NR_fsmount = 432, NR_fspick = 433, NR_mount_setattr = 442,
@@ -84,6 +84,7 @@ enum {
 #define S_IFMT 0170000
 #define S_IFLNK 0120000
 #define S_IFREG 0100000
+#define S_IFCHR 0020000
 #define S_ISUID 04000
 #define S_ISGID 02000
 #define S_IFDIR 0040000
@@ -185,6 +186,7 @@ struct bind {
 enum { RUID, EUID, SUID, FSUID, RGID, EGID, SGID, FSGID, ID_COUNT };
 
 struct config {
+    uint64_t kgsl_rdev; /* host device number + 1, or 0 when KGSL is absent */
     uint64_t robust_socket_ino, robust_gate_ino;
     int robust; /* opted-in session under the exit supervisor */
     char root[512]; /* the rootfs, a host path without symlinks */
@@ -211,6 +213,11 @@ struct config {
 };
 
 extern struct config cfg;
+
+void dri_init(void);
+int kgsl_device(uint32_t mode, uint64_t rdev);
+void dri_statx(struct kstatx* st);
+long do_kcmp(const uint64_t* x);
 
 /* -- Functions -------------------------------------------------------------------- */
 
