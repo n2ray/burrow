@@ -914,30 +914,13 @@ static const char* proc_root_rest(const char* p) {
 
 /* Fields 4 (parent) and 22 (start time) of /proc/<@pid>/stat, "self" for 0. */
 static int pid_stat(unsigned long pid, unsigned long* parent, unsigned long* start) {
-    char path[40] = "/proc/self", buf[1024];
+    char path[40] = "/proc/self";
     memcpy(pid ? format_unsigned(path + 6, pid) : path + 10, "/stat", 6);
-    long fd = sys(NR_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
-    if (fd < 0) return 0;
-    long n = sys(NR_read, fd, buf, sizeof(buf) - 1, 0);
-    sys(NR_close, fd, 0, 0, 0);
-    if (n <= 0) return 0;
-    buf[n] = 0;
-    /* The name in parentheses may hold anything: the fields follow the last ")". */
-    const char* p = 0;
-    for (long i = 0; i < n; i++)
-        if (buf[i] == ')') p = buf + i;
-    if (p == 0 || n - (p - buf) < 4) return 0;
-    p += 4; /* ") S " */
-    for (int field = 4; *p != 0; field++) {
-        if (field == 4) *parent = parse_unsigned(&p);
-        if (field == 22) {
-            *start = parse_unsigned(&p);
-            return 1;
-        }
-        while (*p != 0 && *p != ' ') p++;
-        if (*p == ' ') p++;
-    }
-    return 0;
+    static const int fields[] = {4, 22}; /* the parent, the start time */
+    unsigned long values[2];
+    if (!stat_fields(path, 2, fields, values)) return 0;
+    *parent = values[0], *start = values[1];
+    return 1;
 }
 
 /* The record of a chroot()ed process, <first root>/tmp/.burrow-roots/<pid>-<start
