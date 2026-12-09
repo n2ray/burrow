@@ -11,6 +11,23 @@
  * as long as a sockaddr_nl and its nl_pid bytes are zero: readers check that
  * answers come from the kernel by those (glibc, iproute2).
  *
+ * Two things a socket of ours must stand in for, both found on a Xiaomi 16
+ * (Android 16, kernel 6.6) where bind() is EACCES but everything else works:
+ *
+ *  - send(): a netlink client addresses the kernel with bind(), not with
+ *    sendto(), and writes with send() (iproute2's rtnl_dump_request). The
+ *    kernel treats a netlink socket as connected to the kernel; a Unix socket
+ *    is not, so the call is ENOTCONN - which is why "ip link" printed
+ *    "Cannot send dump request: Transport endpoint is not connected" and
+ *    "ip address" nothing at all. trap.c now traps sendto() without an
+ *    address too, and netlink_send() takes those.
+ *  - a kernel that answers nothing: some devices let the app bind and send
+ *    but drop every answer, so the "refused" trigger above never fires and
+ *    every dump hangs. kernel_mute() asks once, and a socket bind() accepted
+ *    on such a device is adopted all the same. A forwarded request also waits
+ *    with a timeout now: no answer is an empty dump or EOPNOTSUPP, never a
+ *    process stuck in sendto().
+ *
  * A process that unshared a network namespace of its own (own_network, see
  * do_unshare()) has one only by pretense: there the requests that would change
  * it (addresses, links, routes) are not made, only acknowledged, as before this
@@ -21,11 +38,13 @@
 #include "burrow.h"
 
 #define NR_dup3 24
+#define NR_setsockopt 208
 #define AF_NETLINK 16
 #define SOCK_DGRAM 2
 #define SOCK_RAW 3
 #define MSG_DONTWAIT 0x40
 #define SOL_SOCKET 1
+#define SO_RCVTIMEO 20
 #define SO_PROTOCOL 38
 #define SO_DOMAIN 39
 #define F_GETFD 1
@@ -35,6 +54,7 @@
 #define ENODEV 19
 #define EADDRINUSE 98
 #define ENOTCONN 107
+#define EOPNOTSUPP 95
 
 #define NLM_F_ACK 0x4
 #define NLM_F_MULTI 0x2
@@ -110,13 +130,19 @@ static int ours(long fd, char* name) {
     return 1;
 }
 
-/* A refused netlink route socket @fd becomes ours; 0 if it is not one. */
-static int adopt(long fd, char* name) {
+/* Whether @fd is a route netlink socket (the one Android half-refuses). */
+static int is_route_socket(long fd) {
     int domain = 0, protocol = -1;
     uint32_t n = sizeof(int);
     if (sys6(NR_getsockopt, fd, SOL_SOCKET, SO_DOMAIN, (long) &domain, (long) &n, 0) < 0 || domain != AF_NETLINK) return 0;
     n = sizeof(int);
     if (sys6(NR_getsockopt, fd, SOL_SOCKET, SO_PROTOCOL, (long) &protocol, (long) &n, 0) < 0 || protocol != 0) return 0;
+    return 1;
+}
+
+/* A refused netlink route socket @fd becomes ours; 0 if it is not one. */
+static int adopt(long fd, char* name) {
+    if (!is_route_socket(fd)) return 0;
     long s = sys(NR_socket, AF_UNIX, SOCK_DGRAM | O_CLOEXEC, 0, 0);
     if (s < 0) return 0;
     uint32_t unique = (uint32_t) sys(NR_getpid, 0, 0, 0, 0) * 64;
@@ -164,23 +190,72 @@ static void set_pid(char* buf, long n, uint32_t pid, int* last) {
     }
 }
 
+/* Whether the kernel answers a route dump at all. Asked once per process, on a
+ * socket of ours, with a 300 ms wait: Android on some devices lets an app bind
+ * a netlink socket and send on it, then drops every answer, and a dump that
+ * waits forever is worse than a made-up one. 0 while it is still unknown. */
+static int kernel_mute = -1;
+
+static int kernel_is_mute(void) {
+    if (kernel_mute >= 0) return kernel_mute;
+    kernel_mute = 1;
+    long s = sys(NR_socket, AF_NETLINK, SOCK_RAW | O_CLOEXEC, 0, 0);
+    if (s < 0) return 1;
+    struct {
+        long seconds, microseconds;
+    } wait = {0, 150000};
+    sys6(NR_setsockopt, s, SOL_SOCKET, SO_RCVTIMEO, (long) &wait, sizeof(wait), 0);
+    struct {
+        struct nlmsghdr h;
+        uint8_t family, pad[7];
+    } req = {{sizeof(req), RTM_GETADDR, 1 | NLM_F_DUMP, 1, 0}, 0, {0}};
+    char buf[512];
+    long n = -1;
+    if (sys6(NR_sendto, s, (long) &req, sizeof(req), 0, (long) kernel, sizeof(kernel)) >= 0)
+        n = sys6(NR_recvfrom, s, (long) buf, sizeof(buf), 0, 0, 0);
+    sys(NR_close, s, 0, 0, 0);
+    kernel_mute = n <= 0;
+    return kernel_mute;
+}
+
 /* Request @req to the kernel; its answers to our socket. */
 static long forward(long fd, const char* name, const struct nlmsghdr* req, uint32_t pid) {
     long s = sys(NR_socket, AF_NETLINK, SOCK_RAW | O_CLOEXEC, 0, 0);
     if (s < 0) return s;
+    struct {
+        long seconds, microseconds;
+    } wait = {2, 0};
+    sys6(NR_setsockopt, s, SOL_SOCKET, SO_RCVTIMEO, (long) &wait, sizeof(wait), 0);
     long r = sys6(NR_sendto, s, (long) req, req->len, 0, (long) kernel, sizeof(kernel));
     char buf[BUFFER];
     /* A dump goes on as it is read; anything else is answered within sendto(). */
-    int dump = (req->flags & NLM_F_DUMP) == NLM_F_DUMP, last = 0;
+    int dump = (req->flags & NLM_F_DUMP) == NLM_F_DUMP, last = 0, any = 0;
     while (r >= 0 && !last) {
         long n = sys6(NR_recvfrom, s, (long) buf, sizeof(buf), dump ? 0 : MSG_DONTWAIT, 0, 0);
         if (n == -EINTR) continue;
         if (n <= 0) break;
+        any = 1;
         set_pid(buf, n, pid, &last);
         answer(fd, name, buf, n);
     }
     sys(NR_close, s, 0, 0, 0);
-    return r < 0 ? r : 0;
+    if (r < 0) return r;
+    /* The kernel answered nothing: a dump ends empty, so its reader stops; a
+     * single request is not supported. Both are better than a caller waiting
+     * for an answer that will never come. */
+    if (!any) {
+        kernel_mute = 1;
+        if (dump) {
+            struct nlmsghdr done = {sizeof(done) + 4, NLMSG_DONE, NLM_F_MULTI, req->seq, pid};
+            char m[sizeof(done) + 4];
+            memcpy(m, &done, sizeof(done));
+            memset(m + sizeof(done), 0, 4);
+            answer(fd, name, m, sizeof(m));
+        } else {
+            error_answer(fd, name, req, -EOPNOTSUPP, pid);
+        }
+    }
+    return 0;
 }
 
 /* The interfaces that have an address, with their names: an IPv4 address's
@@ -377,7 +452,13 @@ long netlink_sendmsg(long fd, const void* vec, size_t count, long r) {
 
 long netlink_bind(long fd, long r) {
     char name[12];
-    if (r >= 0 || !taken(fd, r, name)) return r;
+    if (r >= 0) {
+        /* The kernel took the bind. Where it then answers nothing (bind allowed,
+         * every dump dropped), the socket is taken anyway, so that a dump
+         * cannot hang: the probe costs its wait only on such a device. */
+        return is_route_socket(fd) && kernel_is_mute() && adopt(fd, name) ? 0 : r;
+    }
+    if (!taken(fd, r, name)) return r;
     return 0;
 }
 

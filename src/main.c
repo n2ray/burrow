@@ -192,6 +192,7 @@ static void launch(long argc, char** argv, char** envp) {
         }
         if (a[0] != '-') break;
         if (same(a, "--robust")) { robust_requested = 1; continue; }
+        if (same(a, "--allow-app-ports")) { cfg.allow_app_ports = 1; continue; }
         if (i + 1 >= argc) die("missing value for ", a);
         if (same(a, "-r")) root = argv[++i];
         else if (same(a, "-b")) add_bind(argv[++i]);
@@ -218,7 +219,7 @@ static void launch(long argc, char** argv, char** envp) {
         else die("unknown option ", a);
     }
     if (root == 0 || i >= argc)
-        die("usage: burrow -r ROOTFS [-b HOST[:GUEST]]... [-k GUEST]... [-w DIR] [-d DNS_PORT] [-s STATS_FILE] [-x X86_INTERPRETER] PROGRAM [ARG]...", 0);
+        die("usage: burrow -r ROOTFS [-b HOST[:GUEST]]... [-k GUEST]... [-w DIR] [-d DNS_PORT] [-s STATS_FILE] [-x X86_INTERPRETER] [--robust] [--allow-app-ports] PROGRAM [ARG]...", 0);
     cfg.exec_fd = -1;
 
     long fd = sys(NR_openat, AT_FDCWD, root, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);

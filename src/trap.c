@@ -184,13 +184,11 @@ long install_filter(void) {
     f[i++] = (struct sock_filter){JSET, 0, 1, MMAP_TRAPPED};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_TRAP | TRAP_DATA};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
-    /* sendto() with a destination only: do_sendto() rewrites nothing without one (send() on a connected socket). */
-    f[i++] = (struct sock_filter){JEQ, 0, 6, NR_sendto};
-    f[i++] = (struct sock_filter){LD_ABS, 0, 0, 48}; /* args[4], low half */
-    f[i++] = (struct sock_filter){JEQ, 0, 3, 0};
-    f[i++] = (struct sock_filter){LD_ABS, 0, 0, 52}; /* high half */
-    f[i++] = (struct sock_filter){JEQ, 0, 1, 0};
-    f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
+    /* sendto(), with or without a destination: a netlink client addresses the kernel with bind()
+     * and writes with send() (iproute2's rtnl_dump_request), and a socket of netlink.c's is a Unix
+     * socket that refuses that call (ENOTCONN) - netlink_send() takes it. Everything else pays the
+     * trap and lands where it did (do_sendto() with no address rewrites nothing). */
+    f[i++] = (struct sock_filter){JEQ, 0, 1, NR_sendto};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_TRAP | TRAP_DATA};
     /* recvfrom() with an address only: do_recvfrom() rewrites the DNS proxy's sender, and
      * netlink.c queues its answers. recv() on any socket passes (Firefox's and curl's
@@ -770,6 +768,33 @@ static int own_network;
 
 int network_pretends(void) { return own_network; }
 
+/* The app's own servers on the phone's loopback: its web server (47150), the
+ * receiver ("share to computer", 7892) and adbd (5555). The guest shares
+ * Android's loopback - that is what makes a Linux server visible on the phone -
+ * so without a policy a program in the guest can drive them. Refused unless the
+ * session was started with --allow-app-ports (MANUAL.md, SECURITY.md). */
+static int app_loopback_port(const char* addr, long length) {
+    if (addr == 0 || length < 8) return 0;
+    uint32_t port = (uint32_t) (((uint8_t) addr[2] << 8) | (uint8_t) addr[3]);
+    if (port != 47150 && port != 7892 && port != 5555) return 0;
+    if (*(const uint16_t*) addr == AF_INET) return ((const uint8_t*) addr)[4] == 127;
+    if (*(const uint16_t*) addr == AF_INET6 && length >= 24) {
+        static const uint8_t loop[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+        return memcmp(addr + 8, loop, 16) == 0;
+    }
+    return 0;
+}
+
+/* Records the inet socket behind @fd for /proc/net (netstat.c): the peer's
+ * endpoint when connecting, the bound one (a listener) otherwise. */
+static void record_socket(long fd, const char* addr, long length, int connecting) {
+    if (addr == 0 || length < 8) return;
+    uint16_t family = *(const uint16_t*) addr;
+    uint32_t port = (uint32_t) (((uint8_t) addr[2] << 8) | (uint8_t) addr[3]);
+    if (family == AF_INET) netstat_add(fd, connecting ? addr + 4 : 0, connecting ? port : 0);
+    else if (family == AF_INET6 && length >= 24) netstat_add(fd, connecting ? addr + 8 : 0, connecting ? port : 0);
+}
+
 static long send_to(const uint64_t* x, const char* to, long to_length) {
     long fd = (long) x[0], size = (long) x[2], flags = (long) x[3];
     long r = sys6(NR_sendto, fd, (long) x[1], size, flags | MSG_DONTWAIT, (long) to, to_length);
@@ -1219,6 +1244,8 @@ static long open_as_root(long nr, const char* host, long flags, long a, long b) 
     }
     int proc = r == -EACCES && !(flags & O_PATH) ? proc_file(host) : -1;
     if (proc >= 0) return proc_open(proc, flags);
+    int net = r == -EACCES && !(flags & O_PATH) ? netstat_file(host) : -1;
+    if (net >= 0) return netstat_open(net, flags);
     if (r == -ENOENT && id_map(host)) return sys(NR_openat, AT_FDCWD, "/dev/null", flags & ~(long) (O_CREAT | O_EXCL), 0);
     if (r != -EACCES || id(FSUID) != 0 || (flags & O_PATH)) return r;
     struct kstat st;
@@ -1933,8 +1960,13 @@ static long emulate(long nr, const uint64_t* x) {
         dirfd = AT_FDCWD;
         ON_HOST(!(x[2] & IN_DONT_FOLLOW), sys(NR_inotify_add_watch, x[0], host, x[2], 0));
     case NR_bind:
-    case NR_connect:
-        return netlink_bind((long) x[0], do_socket_path(nr, (long) x[0], (const char*) x[1], (long) x[2]));
+    case NR_connect: {
+        if (nr == NR_connect && !cfg.allow_app_ports && app_loopback_port((const char*) x[1], (long) x[2]))
+            return -ECONNREFUSED;
+        long r = netlink_bind((long) x[0], do_socket_path(nr, (long) x[0], (const char*) x[1], (long) x[2]));
+        if (r >= 0) record_socket((long) x[0], (const char*) x[1], (long) x[2], nr == NR_connect);
+        return r;
+    }
     case NR_sendmsg: {
         const struct kmsghdr* m = (const struct kmsghdr*) x[1];
         long r = do_sendmsg((long) x[0], m, (long) x[2]);

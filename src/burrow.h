@@ -94,6 +94,8 @@ enum {
 #define X_OK 1
 #define AF_UNIX 1
 #define AF_INET 2
+#define AF_INET6 10
+#define ECONNREFUSED 111
 #define PROT_READ 1
 #define PROT_WRITE 2
 #define PROT_EXEC 4
@@ -211,6 +213,7 @@ struct config {
     char x86[512];           /* the x86 programs' interpreter (-x, FEX), a guest path; empty if none */
     long exec_fd;            /* the program's open file for the interpreter (AT_EXECFD), -1 if none */
     char hostname[65];       /* the guest's /etc/hostname at launch, uname()'s nodename; empty for the kernel's */
+    int allow_app_ports;     /* a guest may connect to the app's own loopback servers (--allow-app-ports) */
 };
 
 extern struct config cfg;
@@ -325,6 +328,13 @@ void netlink_name(char* addr, uint32_t length, int self); /* our socket's name a
 /* trap.c: the process unshared a network namespace of its own, pretended (do_unshare()): netlink
  * requests that would change it are not made, only acknowledged. */
 int network_pretends(void);
+
+/* netstat.c: the files of /proc/net Android refuses, made up; and the table of
+ * the sockets the guest bound and connected that their tcp/udp rows come from. */
+int netstat_file(const char* host); /* its index, -1 if none */
+long netstat_open(int which, long flags);
+void netstat_add(long fd, const void* remote, uint32_t remote_port);
+void netstat_reset(void);
 
 /* procfs.c: the files of /proc that Android refuses, made up. */
 int proc_file(const char* host); /* its index, -1 if none */
