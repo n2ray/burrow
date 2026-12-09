@@ -124,7 +124,14 @@ os.chdir(d)
 ok(os.readlink("/proc/self/exe") == os.path.realpath(sys.executable), "/proc/self/exe is a guest path")
 ok(os.readlink("/proc/self/fd/%d" % fd) == d, "/proc/self/fd/N is a guest path")
 dirfd = os.open("/tmp", os.O_PATH | os.O_DIRECTORY)
-ok(os.path.exists("/proc/self/fd/%d/burrow-tests/paths.py" % dirfd), "a binding is seen through /proc/self/fd/N/")
+probe = "/tmp/burrow-fdprobe.%d" % os.getpid()
+with open(probe, "w") as out:
+    out.write("fd")
+# The name after the descriptor's own: /tmp, or the directory it is bound to (a phone's binding).
+ok(os.path.exists("/proc/self/fd/%d/%s" % (dirfd, os.path.basename(probe))) and
+   open("/proc/self/fd/%d/%s" % (dirfd, os.path.basename(probe))).read() == "fd",
+   "a directory is seen through /proc/self/fd/N/")
+os.unlink(probe)
 os.close(dirfd)
 ok(os.path.realpath(sys.executable) in open("/proc/self/maps").read(), "/proc/self/maps has guest paths")
 
@@ -175,24 +182,55 @@ def store():
         return []
 
 
+def chain_place(b):
+    """The directory the chains of faked links made in @b are kept in: @b itself where the tests
+    directory is bound by the host (a chain beside its file), the store of the tree @b is in — a
+    hidden .l2s at its root, here the walked home (README, link2symlink: "New chains keep their
+    intermediate and file in a store, /.l2s of the tree the file is in") — or /.l2s, the rootfs's
+    own, which a link made in a binding must not touch (the store() checks below say so). None when
+    nothing anywhere keeps it: then the link was not faked, or was lost."""
+    p = b
+    while True:
+        try:
+            if any(n.startswith(".l2s.") for n in os.listdir(p)):
+                return p
+        except OSError:
+            return None
+        # The store is hidden from the listing of its tree's root (l2s.c), so it is opened, not listed
+        # in its parent.
+        try:
+            if any(n.startswith(".l2s.") for n in os.listdir(p.rstrip("/") + "/.l2s")):
+                return p.rstrip("/") + "/.l2s"
+        except OSError:
+            pass
+        if p == "/":
+            return None
+        p = os.path.dirname(p)
+
+
 p = tempfile.mkdtemp()  # in the rootfs: a faked link keeps its chain in the store, a real one nowhere
 open(p + "/f", "w").close()
 before = store()
 os.link(p + "/f", p + "/g")
 faked = store() != before
 shutil.rmtree(p)
-kept = store()
+# The rootfs's store, before the link below. A chain made there is named after the file's inode
+# (l2s.c, format_unsigned(ino, st->ino)), and a live phone runs other programs while this test does:
+# what counts is a chain of *this* file's, not a change in the store's listing.
+rootfs_before = set(store())
 b = tempfile.mkdtemp(dir=os.path.dirname(os.path.abspath(__file__)))
 open(b + "/o", "w").write("bound")
+o_ino = os.stat(b + "/o").st_ino
 os.link(b + "/o", b + "/p")
 
 
-def chains():
-    return any(n.startswith(".l2s.") for n in os.listdir(b))
+def rootfs_gained():
+    return sorted(n for n in set(store()) - rootfs_before if str(o_ino) in n)
 
 
 ok(open(b + "/p").read() == "bound" and os.stat(b + "/o").st_nlink == 2, "link in a binding")
-ok(chains() if faked else sorted(os.listdir(b)) == ["o", "p"], "link in a binding: its chain beside it")
+ok((chain_place(b) is not None and not rootfs_gained()) if faked else sorted(os.listdir(b)) == ["o", "p"],
+   "link in a binding: its chain kept, and not in the rootfs's store")
 os.unlink(b + "/o")
 ok(open(b + "/p").read() == "bound" and os.stat(b + "/p").st_nlink == 1, "link in a binding: unlink one")
 ok(os.listdir(b) == ["p"], "link in a binding: one link left, a plain file again")
@@ -200,8 +238,8 @@ os.link(b + "/p", b + "/q")
 os.rename(b + "/q", b + "/r")
 os.link(b + "/p", b + "/s")
 os.unlink(b + "/p")
-ok(os.stat(b + "/r").st_nlink == 2 and (chains() if faked else sorted(os.listdir(b)) == ["r", "s"]) and store() == kept,
-   "link in a binding: two left, still a chain")
+ok(os.stat(b + "/r").st_nlink == 2 and (chain_place(b) is not None if faked else sorted(os.listdir(b)) == ["r", "s"]) and
+   not rootfs_gained(), "link in a binding: two left, still a chain")
 os.unlink(b + "/s")
 ok(sorted(os.listdir(b)) == ["r"] and open(b + "/r").read() == "bound", "link in a binding: renamed, then one left")
 # Linked into another directory, which then drops it (a local clone, then its gc): the original is a file again.
