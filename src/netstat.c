@@ -150,6 +150,14 @@ void netstat_add(long fd, const void* remote, uint32_t rport) {
     uint16_t family = *(const uint16_t*) local;
     if (family != AF_INET && family != AF_INET6) return;
     if (n < (family == AF_INET ? 16u : 28u)) return;
+    /* A datagram socket that connects (the resolver, every DNS query) is not an endpoint anyone lists, and a file
+     * write per query is not free: only a stream connection and any bound socket are recorded. */
+    if (remote != 0) {
+        int type = 0;
+        uint32_t t = sizeof(type);
+        if (sys6(NR_getsockopt, fd, SOL_SOCKET, 3 /* SO_TYPE */, (long) &type, (long) &t, 0) == 0 && type == SOCK_DGRAM)
+            return;
+    }
     int size = family == AF_INET ? 4 : 16;
     const uint8_t* address = local + (family == AF_INET ? 4 : 8);
     if (remote != 0) memcpy(peer, remote, size);
