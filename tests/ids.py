@@ -83,5 +83,14 @@ if pid == 0:
     os._exit(0 if os.getresuid() == (1000, 0, 0) else 1)
 ok(os.waitpid(pid, 0)[1] == 0, "setresuid with a saved 0, then setuid(0)")
 
+# uname()'s nodename is the guest's /etc/hostname, read at launch as a boot sets it (Android's is "localhost").
+try:
+    name = open("/etc/hostname").read().split()[0][:64]
+except (OSError, IndexError):
+    name = None
+ok(name is None or os.uname().nodename == name, "uname()'s nodename is /etc/hostname's")
+host = open("/proc/sys/kernel/hostname").read().strip()
+ok(name is None or host == name, "/proc/sys/kernel/hostname agrees: " + host)
+
 shutil.rmtree(d)
 sys.exit(1 if fails else 0)

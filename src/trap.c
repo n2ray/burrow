@@ -24,9 +24,9 @@ static const uint16_t trapped[] = {
     NR_openat, NR_readlinkat, NR_getdents64, NR_newfstatat, NR_fstat, NR_utimensat, NR_rt_sigaction, NR_rt_sigprocmask,
     NR_rt_sigreturn, NR_rt_sigsuspend,
     NR_setregid, NR_setgid, NR_setreuid, NR_setuid, NR_setresuid, NR_getresuid, NR_setresgid, NR_getresgid,
-    NR_setfsuid, NR_setfsgid, NR_getgroups, NR_setgroups, NR_getuid, NR_geteuid, NR_getgid, NR_getegid, NR_bind, NR_connect,
+    NR_setfsuid, NR_setfsgid, NR_getgroups, NR_setgroups, NR_uname, NR_getuid, NR_geteuid, NR_getgid, NR_getegid, NR_bind, NR_connect,
     NR_execve, NR_renameat2, NR_execveat, NR_statx, NR_openat2, NR_faccessat2, NR_fchmodat2, NR_sendmsg,
-    NR_recvfrom, NR_getsockname, NR_getpeername, NR_shmget, NR_shmctl, NR_shmat, NR_shmdt, NR_chroot,
+    NR_getsockname, NR_getpeername, NR_shmget, NR_shmctl, NR_shmat, NR_shmdt, NR_chroot,
     NR_semget, NR_semctl, NR_semtimedop, NR_semop, NR_msgget, NR_msgctl, NR_msgrcv, NR_msgsnd,
     NR_kcmp,
     NR_clone3, /* ENOSYS, as under Android: CLONE_CLEAR_SIGHAND would drop our handler */
@@ -83,7 +83,7 @@ long install_filter(void) {
      * uncacheable, and every syscall would run the whole filter. Stage 2 is for the others. */
     static const uint16_t conditional[] = {NR_ioctl, NR_ppoll, NR_epoll_pwait, NR_epoll_pwait2, NR_pselect6,
                                            NR_lseek, NR_getsockopt, NR_socket, NR_prctl, NR_clone,
-                                           NR_mprotect, NR_sendto, NR_mmap /* last: only with --robust */};
+                                           NR_mprotect, NR_sendto, NR_recvfrom, NR_mmap /* last: only with --robust */};
     enum { N_COND = sizeof(conditional) / sizeof(*conditional), N_MAX = N_TRAPPED + N_ROBUST };
     _Static_assert(N_COND + N_MAX < 255, "jt is 8 bit");
     uint16_t trapping[N_MAX];
@@ -92,7 +92,7 @@ long install_filter(void) {
     if (cfg.robust) memcpy(trapping + n_trap, robust_only, sizeof robust_only), n_trap += N_ROBUST;
     else n_cond--;
     unsigned n_watched = n_cond + n_trap;
-    struct sock_filter f[12 + N_COND + 2 * N_MAX + 94];
+    struct sock_filter f[12 + N_COND + 2 * N_MAX + 101];
     int i = 0;
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 4}; /* arch */
     f[i++] = (struct sock_filter){JEQ, 1, 0, AUDIT_ARCH_AARCH64};
@@ -186,6 +186,16 @@ long install_filter(void) {
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
     /* sendto() with a destination only: do_sendto() rewrites nothing without one (send() on a connected socket). */
     f[i++] = (struct sock_filter){JEQ, 0, 6, NR_sendto};
+    f[i++] = (struct sock_filter){LD_ABS, 0, 0, 48}; /* args[4], low half */
+    f[i++] = (struct sock_filter){JEQ, 0, 3, 0};
+    f[i++] = (struct sock_filter){LD_ABS, 0, 0, 52}; /* high half */
+    f[i++] = (struct sock_filter){JEQ, 0, 1, 0};
+    f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
+    f[i++] = (struct sock_filter){RET, 0, 0, RET_TRAP | TRAP_DATA};
+    /* recvfrom() with an address only: do_recvfrom() rewrites the DNS proxy's sender, and
+     * netlink.c queues its answers. recv() on any socket passes (Firefox's and curl's
+     * network, PipeWire, bwrap's netlink ACK): ~2 us less a call on the phone. */
+    f[i++] = (struct sock_filter){JEQ, 0, 6, NR_recvfrom};
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 48}; /* args[4], low half */
     f[i++] = (struct sock_filter){JEQ, 0, 3, 0};
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 52}; /* high half */
@@ -437,11 +447,7 @@ static long do_statfs(long nr, const uint64_t* x) {
         if ((r = sys(NR_statfs, host, x[1], 0, 0)) < 0) return r;
     } else {
         if ((r = sys(NR_fstatfs, x[0], x[1], 0, 0)) < 0) return r;
-        char link[32] = "/proc/self/fd/";
-        format_unsigned(link + 14, (unsigned long) x[0]);
-        long n = sys(NR_readlinkat, AT_FDCWD, link, host, PATH_MAX - 1);
-        if (n <= 0) return 0;
-        host[n] = 0;
+        if (fd_path((long) x[0], host, PATH_MAX) <= 0) return 0;
     }
     long* type = (long*) x[1]; /* f_type, the first field */
     if (*type == SYSFS_MAGIC || *type == CGROUP2_MAGIC || host[0] != '/' || !guest_sees(host) ||
@@ -757,46 +763,12 @@ static long do_sendmsg(long fd, const struct kmsghdr* m, long flags) {
 /* A network namespace of its own, pretended like the others (see do_unshare()):
  * the host's loopback stays, already up. bwrap --unshare-net (Glycin's image
  * loaders, behind every GTK file manager) brings "lo" up over a route netlink
- * socket, which Android refuses an app to bind or send on: in such a process
- * both succeed, and its requests are acknowledged. exec() forgets it. */
+ * socket, which Android refuses an app to bind or send on: netlink.c answers
+ * those, and in a pretended namespace it only acknowledges the requests that
+ * would change it. exec() forgets it. */
 static int own_network;
-#define AF_NETLINK 16
-#define NLMSG_ERROR 2
-#define NLM_F_ACK 4
-/* ponytail: one request at a time, per process: bwrap's is the only caller known. A table by fd if two threads ever do this. */
-static struct {
-    long fd;
-    uint32_t request[4]; /* its nlmsghdr: length, type and flags, sequence, port */
-} netlink_ack = {-1, {0}};
 
-static int to_netlink(const char* address, long length) {
-    return own_network && address != 0 && length >= 2 && *(const uint16_t*) address == AF_NETLINK;
-}
-
-static long netlink_bind(const uint64_t* x) {
-    long r = sys(NR_bind, x[0], x[1], x[2], 0);
-    return r == -EACCES ? 0 : r;
-}
-
-static long netlink_send(const uint64_t* x) {
-    long r = sys6(NR_sendto, (long) x[0], (long) x[1], (long) x[2], (long) x[3], (long) x[4], (long) x[5]);
-    const uint32_t* request = (const uint32_t*) x[1];
-    if (r != -EACCES || request == 0 || x[2] < 16 || !((request[1] >> 16) & NLM_F_ACK)) return r;
-    netlink_ack.fd = (long) x[0];
-    memcpy(netlink_ack.request, request, 16);
-    return (long) x[2];
-}
-
-/* The kernel's answer to a request that was carried out: NLMSG_ERROR with error 0 and the request's header. */
-static long netlink_receive(const uint64_t* x) {
-    uint32_t answer[9] = {36, NLMSG_ERROR, netlink_ack.request[2], netlink_ack.request[3], 0};
-    memcpy(answer + 5, netlink_ack.request, 16);
-    netlink_ack.fd = -1;
-    long n = x[2] < sizeof(answer) ? (long) x[2] : (long) sizeof(answer);
-    if (x[1] == 0) return -EFAULT;
-    memcpy((void*) x[1], answer, (unsigned long) n);
-    return n;
-}
+int network_pretends(void) { return own_network; }
 
 static long send_to(const uint64_t* x, const char* to, long to_length) {
     long fd = (long) x[0], size = (long) x[2], flags = (long) x[3];
@@ -810,7 +782,6 @@ static long send_to(const uint64_t* x, const char* to, long to_length) {
 static long do_sendto(const uint64_t* x) {
     char un[110];
     long un_length, dir;
-    if (to_netlink((const char*) x[4], (long) x[5])) return netlink_send(x);
     if (dns_address((const char*) x[4], (long) x[5], un)) return send_to(x, un, 16);
     long r = socket_address((const char*) x[4], (long) x[5], 1, un, &un_length, &dir);
     if (r < 0) return r;
@@ -823,7 +794,6 @@ static long do_sendto(const uint64_t* x) {
 /* recvfrom(): answers of the DNS proxy come from the nameserver, else
  * resolvers (glibc's, c-ares) drop them. */
 static long do_recvfrom(const uint64_t* x) {
-    if (netlink_ack.fd >= 0 && netlink_ack.fd == (long) x[0]) return netlink_receive(x);
     /* Without waiting first; MSG_WAITALL would take a part of what it is to wait for. */
     long r;
     if (x[3] & MSG_WAITALL) {
@@ -836,6 +806,8 @@ static long do_recvfrom(const uint64_t* x) {
             r = waiting(NR_recvfrom, (long) x[0], (long) x[1], (long) x[2], (long) x[3], (long) x[4], (long) x[5]);
     }
     char* from = (char*) x[4];
+    /* An answer of netlink.c's comes from the kernel, not from our socket's name. */
+    if (r >= 0 && from != 0 && x[5] != 0 && *(const uint32_t*) x[5] == 12) netlink_name(from, 12, 0);
     if (r < 0 || cfg.dns_port == 0 || from == 0 || x[5] == 0 || *(const uint32_t*) x[5] < 8 ||
         *(const uint16_t*) from != AF_INET)
         return r;
@@ -864,6 +836,8 @@ static long do_sockname(long nr, long fd, char* addr, uint32_t* length) {
         }
     }
     if (length == 0) return -EFAULT;
+    /* One of netlink.c's sockets: its name as the netlink address the guest bound. */
+    netlink_name(a, n, nr == NR_getsockname);
     memcpy(addr, a, *length < n ? *length : n);
     *length = n;
     return 0;
@@ -1010,11 +984,8 @@ long emulate_execve(long dirfd, const char* path, char* const* argv, char* const
     if (path == 0) return -EFAULT;
     head[0] = argv != 0 ? argv[0] : 0;
     if (empty(path) && (flags & AT_EMPTY_PATH)) {
-        char link[32] = "/proc/self/fd/";
-        format_unsigned(link + 14, (unsigned long) (int) dirfd);
-        r = sys(NR_readlinkat, AT_FDCWD, link, host, PATH_MAX - 1);
+        r = fd_path((int) dirfd, host, PATH_MAX);
         if (r < 0) return -EBADF;
-        host[r] = 0;
         r = host_to_guest(host, guest, PATH_MAX);
     } else {
         if (path[0] == 0) return -ENOENT;
@@ -1179,6 +1150,7 @@ static void relock_dir(const char* dir, uint32_t mode) {
  * of. bwrap looks every bind mount it made up there, to mount it again with
  * its flags. */
 static int own_mountinfo(const char* host);
+static int guest_mounts_file(const char* host);
 
 static char* mount_field(char* at, const char* end, const char* path) {
     for (; *path != 0 && at + 5 < end; path++) {
@@ -1238,6 +1210,7 @@ static long open_as_root(long nr, const char* host, long flags, long a, long b) 
     if (!(flags & O_PATH) && proc_maps(host)) return proc_maps_open(host, flags);
     if (!(flags & O_PATH) && proc_status(host)) return proc_status_open(host, flags);
     if (!(flags & O_PATH) && own_mountinfo(host)) return mountinfo_open(flags);
+    if (!(flags & O_PATH) && guest_mounts_file(host)) return proc_mounts_open(host, flags);
     long r = open_waits(host, flags) ? waiting(nr, AT_FDCWD, (long) host, a, b, 0, 0) : sys(nr, AT_FDCWD, host, a, b);
     if (r == -ELOOP && (flags & O_NOFOLLOW) && !(flags & O_PATH)) {
         /* A faked hard link is its file, also unfollowed (ostree's checkouts). */
@@ -1273,11 +1246,8 @@ static long l2s_path_fd(long fd, long flags) {
     struct kstat st;
     if (fd < 0 || (flags & (O_PATH | O_NOFOLLOW)) != (O_PATH | O_NOFOLLOW)) return fd;
     if (sys(NR_fstat, fd, &st, 0, 0) < 0 || (st.mode & S_IFMT) != S_IFLNK) return fd;
-    char link[32] = "/proc/self/fd/", host[PATH_MAX], final[PATH_MAX];
-    format_unsigned(link + 14, (unsigned long) fd);
-    long n = sys(NR_readlinkat, AT_FDCWD, link, host, PATH_MAX - 1);
-    if (n <= 0) return fd;
-    host[n] = 0;
+    char host[PATH_MAX], final[PATH_MAX];
+    if (fd_path(fd, host, PATH_MAX) <= 0) return fd;
     if (!l2s_file(host, final)) return fd;
     long r = sys(NR_openat, AT_FDCWD, final, flags, 0);
     if (r < 0) return fd;
@@ -1323,11 +1293,9 @@ static int may_mount(void) { return id(EUID) == 0 || own_namespace; }
 /* note_path() of the directory @fd, opened by the guest path @guest in a process that mounts. */
 static void note_opened(long fd, const char* guest) {
     if (!own_namespace) return;
-    char link[32] = "/proc/self/fd/", host[PATH_MAX];
-    format_unsigned(link + 14, (unsigned long) fd);
-    long n = sys(NR_readlinkat, AT_FDCWD, link, host, PATH_MAX - 1);
+    char host[PATH_MAX];
+    long n = fd_path(fd, host, PATH_MAX);
     if (n <= 0 || host[0] != '/') return;
-    host[n] = 0;
     note_path(host, guest);
 }
 
@@ -1335,6 +1303,11 @@ static int own_mountinfo(const char* host) {
     long n = length_of(host);
     return own_namespace && starts_with(host, "/proc/") && n > 10 && same(host + n - 10, "/mountinfo");
 }
+
+/* /proc/<pid>/mounts and mountinfo of a process that did not unshare: the
+ * guest's, from cfg.binds (proc_mounts() in procfs.c). One that did keeps
+ * own_mountinfo(), which knows the mounts it made and cfg.binds cannot. */
+static int guest_mounts_file(const char* host) { return !own_namespace && proc_mounts(host); }
 
 static long do_unshare(long flags) {
     if (flags & (0x00020000 /* CLONE_NEWNS */ | 0x10000000 /* CLONE_NEWUSER */)) own_namespace = 1;
@@ -1362,12 +1335,9 @@ static long behind_fd(char* host) {
     if (!starts_with(host, "/proc/")) return 0;
     long fd = sys(NR_openat, AT_FDCWD, host, O_PATH | O_CLOEXEC, 0);
     if (fd < 0) return fd;
-    char link[32] = "/proc/self/fd/";
-    format_unsigned(link + 14, (unsigned long) fd);
-    long n = sys(NR_readlinkat, AT_FDCWD, link, host, PATH_MAX - 1);
+    long n = fd_path(fd, host, PATH_MAX);
     sys(NR_close, fd, 0, 0, 0);
     if (n <= 0 || host[0] != '/') return -ENOENT;
-    host[n] = 0;
     return 0;
 }
 
@@ -1553,13 +1523,10 @@ static long do_chroot(const char* path) {
     if (r < 0) return r;
     long fd = sys(NR_openat, AT_FDCWD, host, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
     if (fd < 0) return fd;
-    char link[32] = "/proc/self/fd/";
-    format_unsigned(link + 14, (unsigned long) fd);
-    long n = sys(NR_readlinkat, AT_FDCWD, link, root, sizeof(root) - 1);
+    long n = fd_path(fd, root, sizeof(root));
     sys(NR_close, fd, 0, 0, 0);
     if (n <= 0) return n < 0 ? n : -ENOENT;
     if (n == (long) sizeof(root) - 1) return -ENAMETOOLONG;
-    root[n] = 0;
     long g = length_of(guest);
     if (g == 1) return 0; /* "/" */
     /* shortcut: other threads may resolve a path meanwhile; chroot() comes before them in practice. */
@@ -1848,11 +1815,8 @@ static long emulate(long nr, const uint64_t* x) {
         long r;
         if (empty(path) && (flags & AT_EMPTY_PATH)) {
             /* The file of descriptor @dirfd, by its host path: an unnamed one (O_TMPFILE) cannot get a name. */
-            char link[32] = "/proc/self/fd/";
-            format_unsigned(link + 14, (unsigned long) dirfd);
-            r = sys(NR_readlinkat, AT_FDCWD, link, from, PATH_MAX - 1);
+            r = fd_path(dirfd, from, PATH_MAX);
             if (r < 0) return r == -ENOENT ? -EBADF : r;
-            from[r] = 0;
             if (from[0] != '/' || (r > 10 && same(from + r - 10, " (deleted)"))) return -ENOENT;
             flags = 0;
         } else {
@@ -1937,11 +1901,14 @@ static long emulate(long nr, const uint64_t* x) {
         dirfd = AT_FDCWD;
         ON_HOST(!(x[2] & IN_DONT_FOLLOW), sys(NR_inotify_add_watch, x[0], host, x[2], 0));
     case NR_bind:
-        if (to_netlink((const char*) x[1], (long) x[2])) return netlink_bind(x);
-        /* fall through */
-    case NR_connect: return do_socket_path(nr, (long) x[0], (const char*) x[1], (long) x[2]);
-    case NR_sendmsg: return do_sendmsg((long) x[0], (const struct kmsghdr*) x[1], (long) x[2]);
-    case NR_sendto: return do_sendto(x);
+    case NR_connect:
+        return netlink_bind((long) x[0], do_socket_path(nr, (long) x[0], (const char*) x[1], (long) x[2]));
+    case NR_sendmsg: {
+        const struct kmsghdr* m = (const struct kmsghdr*) x[1];
+        long r = do_sendmsg((long) x[0], m, (long) x[2]);
+        return r >= 0 || m == 0 ? r : netlink_sendmsg((long) x[0], m->iov, m->iovlen, r);
+    }
+    case NR_sendto: return netlink_send((long) x[0], (const void*) x[1], (long) x[2], do_sendto(x));
     case NR_recvfrom: return do_recvfrom(x);
     case NR_getsockname:
     case NR_getpeername: return do_sockname(nr, (long) x[0], (char*) x[1], (uint32_t*) x[2]);
@@ -1999,6 +1966,13 @@ static long emulate(long nr, const uint64_t* x) {
         memcpy(cfg.groups, (const uint32_t*) x[1], size * sizeof(uint32_t));
         cfg.group_count = (int) size;
         return 0;
+    }
+
+    case NR_uname: {
+        /* Android's is "localhost": the guest's own name, as a system set up from /etc/hostname at boot. */
+        long r = sys(NR_uname, x[0], 0, 0, 0);
+        if (r == 0 && cfg.hostname[0]) memcpy((char*) x[0] + 65, cfg.hostname, sizeof(cfg.hostname));
+        return r;
     }
 
     case NR_lseek:

@@ -24,15 +24,6 @@ static void remove_env(char** envp, long index) {
     memmove(envp + index, envp + index + 1, (char*) end - (char*) (envp + index + 1));
 }
 
-/* The host path of the open descriptor @fd, without symlinks. */
-static long fd_path(long fd, char* out, long size) {
-    char link[32] = "/proc/self/fd/";
-    format_unsigned(link + 14, (unsigned long) fd);
-    long n = sys(NR_readlinkat, AT_FDCWD, link, out, size - 1);
-    if (n >= 0) out[n] = 0;
-    return n;
-}
-
 static void add_bind(const char* spec) {
     if (cfg.bind_count == MAX_BINDS) die("too many bindings", 0);
     struct bind* b = &cfg.binds[cfg.bind_count++];
@@ -60,6 +51,20 @@ static void add_bind(const char* spec) {
     /* "/dev/" and "/dev" are the same binding. */
     while (b->guest_length > 1 && b->guest[b->guest_length - 1] == '/') b->guest[--b->guest_length] = 0;
     while (b->host_length > 1 && b->host[b->host_length - 1] == '/') b->host[--b->host_length] = 0;
+}
+
+/* The first line of the guest's /etc/hostname, as a boot would set it. */
+static void read_hostname(void) {
+    char host[PATH_MAX], buf[sizeof(cfg.hostname)];
+    if (host_path(AT_FDCWD, "/etc/hostname", 1, host) < 0) return;
+    long fd = sys(NR_openat, AT_FDCWD, host, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return;
+    long n = sys(NR_read, fd, buf, sizeof(buf) - 1, 0);
+    sys(NR_close, fd, 0, 0, 0);
+    long length = 0;
+    while (length < n && buf[length] != '\n' && buf[length] != ' ' && buf[length] != '\t') length++;
+    memcpy(cfg.hostname, buf, length);
+    cfg.hostname[length] = 0;
 }
 
 /* -- Supervisor ---------------------------------------------------------------- */
@@ -95,22 +100,11 @@ static void on_child(int sig) {
 
 /* The parent of process @pid, from /proc/<pid>/stat, or -1. */
 static long parent_of(long pid) {
-    char path[48] = "/proc/", buf[512];
-    char* end = format_unsigned(path + 6, (unsigned long) pid);
-    memcpy(end, "/stat", 6);
-    long fd = sys(NR_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
-    if (fd < 0) return -1;
-    long n = sys(NR_read, fd, buf, sizeof(buf) - 1, 0);
-    sys(NR_close, fd, 0, 0, 0);
-    if (n <= 0) return -1;
-    buf[n] = 0;
-    /* "pid (comm) state ppid ...": comm may hold anything, ")" included. */
-    long close_paren = -1;
-    for (long i = 0; i < n; i++)
-        if (buf[i] == ')') close_paren = i;
-    if (close_paren < 0 || close_paren + 4 >= n) return -1;
-    const char* p = buf + close_paren + 4;
-    return (long) parse_unsigned(&p);
+    char path[48] = "/proc/";
+    memcpy(format_unsigned(path + 6, (unsigned long) pid), "/stat", 6);
+    static const int ppid[] = {4};
+    unsigned long parent;
+    return stat_fields(path, 1, ppid, &parent) ? (long) parent : -1;
 }
 
 /* Kills every process below this one. Orphans come back to us as their
@@ -266,6 +260,7 @@ static void launch(long argc, char** argv, char** envp) {
     char host[PATH_MAX];
     long r = host_path(AT_FDCWD, workdir, 1, host);
     if (r < 0 || sys(NR_chdir, host, 0, 0, 0) < 0) die("cannot enter ", workdir);
+    read_hostname();
 
     sys(NR_prctl, PR_SET_CHILD_SUBREAPER, 1, 0, 0);
     struct ksigaction stop = {(uintptr_t) on_stop, 0, 0, 0};

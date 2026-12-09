@@ -76,6 +76,16 @@ ok(open(d + "/sub/up").read() == "data" and open(d + "/chain").read() == "data",
 ok(open(d + "/sublink/../f").read() == "data", ".. after a symlink to a directory")
 libc = "/lib/aarch64-linux-gnu/libc.so.6"
 ok(os.path.realpath(libc) == "/usr" + libc and os.stat(libc).st_ino == os.stat("/usr" + libc).st_ino, "/lib -> usr/lib")
+# Symlinks that cross into a binding, and a symlink a file is created through.
+os.symlink("/dev/null", d + "/null")
+os.symlink(os.path.relpath("/proc/self/status", d + "/sub"), d + "/sub/status")
+ok(stat.S_ISCHR(os.stat(d + "/null").st_mode), "a symlink into a binding (/dev)")
+ok(open(d + "/sub/status").read().startswith("Name:"), "a relative symlink into a binding (/proc)")
+os.symlink("made", d + "/dangling")
+with open(d + "/dangling", "w") as out:
+    out.write("through")
+ok(open(d + "/made").read() == "through", "a file created through a dangling symlink")
+ok(stat.S_ISLNK(os.lstat(d + "/sublink/up").st_mode), "lstat of a symlink below a symlink")
 os.chdir(d + "/sublink")
 ok(os.getcwd() == d + "/sub", "getcwd after chdir through a symlink")
 ok(os.readlink("/proc/self/cwd") == d + "/sub", "/proc/self/cwd")
@@ -149,7 +159,7 @@ ok(types["h"] == (False, True) and types["abs"] == (True, False), "link: a file 
 fd = os.open(d + "/h", os.O_RDONLY)
 ok(os.path.basename(os.readlink("/proc/self/fd/%d" % fd)) != "", "link: its descriptor's /proc link reads")
 os.close(fd)
-ok(sorted(n for n in os.listdir(d) if not n.startswith(".l2s.")) == sorted(["abs", "chain", "chain1", "chain2", "chain3", "deep", "deepl", "etc", "g", "h", "loop1", "loop2", "new", "rel", "self", "sub", "sublink"]), "listing")
+ok(sorted(n for n in os.listdir(d) if not n.startswith(".l2s.")) == sorted(["abs", "chain", "chain1", "chain2", "chain3", "dangling", "deep", "deepl", "etc", "g", "h", "loop1", "loop2", "made", "new", "null", "rel", "self", "sub", "sublink"]), "listing")
 os.unlink(d + "/g")
 ok(open(d + "/h").read() == "n" and os.stat(d + "/h").st_nlink == 1, "unlink one link: the other stays")
 os.link(d + "/h", d + "/i")
