@@ -798,7 +798,8 @@ long proc_status_open(const char* host, long flags) {
     return fd < 0 ? fd : read_only(fd, flags);
 }
 
-/* /proc's files show as empty, read-only and root's. */
+/* A made-up file of /proc or /proc/net, for stat() and statx(): it shows as empty, read-only and root's, as the
+ * kernel shows them. */
 long proc_stat(struct kstat* st) {
     long fd = sys(NR_memfd_create, "stat", MFD_CLOEXEC, 0, 0);
     if (fd < 0) return fd;

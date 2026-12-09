@@ -549,6 +549,10 @@ static long stat_host(long dirfd, const char* path, int follow, char* host, stru
     return r;
 }
 
+/* Whether @host is one of the files Burrow makes up (a /proc file or a /proc/net one): Android refuses an app
+ * the real one, so open(), stat() and access() have to answer for it alike. */
+static int made_up(const char* host) { return proc_file(host) >= 0 || netstat_file(host) >= 0; }
+
 /* stat() and lstat(): a faked hard link shows as its file. The last
  * component is looked at unfollowed first: most are no symlink, and that one
  * call answers both. */
@@ -559,7 +563,7 @@ static long do_stat(long dirfd, const char* path, struct kstat* st, long flags) 
     } else {
         char host[PATH_MAX];
         r = stat_host(dirfd, path, 0, host, st);
-        if (r == -EACCES && proc_file(host) >= 0) r = proc_stat(st);
+        if (r == -EACCES && made_up(host)) r = proc_stat(st);
         if (r == 0 && (st->mode & S_IFMT) == S_IFLNK && !l2s_stat(host, st) && !(flags & AT_SYMLINK_NOFOLLOW))
             r = stat_host(dirfd, path, 1, host, st);
     }
@@ -588,7 +592,7 @@ static long do_statx(long dirfd, const char* path, long flags, long mask, struct
         char host[PATH_MAX];
         long nofollow = (flags & ~AT_EMPTY_PATH) | AT_SYMLINK_NOFOLLOW;
         r = statx_host(dirfd, path, 0, flags, mask | 1 /* STATX_TYPE */, host, stx);
-        if (r == -EACCES && proc_file(host) >= 0) r = proc_statx(stx);
+        if (r == -EACCES && made_up(host)) r = proc_statx(stx);
         if (r == 0 && (stx->mode & S_IFMT) == S_IFLNK && !l2s_statx(host, nofollow, mask, stx) &&
             !(flags & AT_SYMLINK_NOFOLLOW))
             r = statx_host(dirfd, path, 1, flags, mask | 1 /* STATX_TYPE */, host, stx);
@@ -1293,7 +1297,7 @@ static int readable_sysfs_dir(const char* host) {
     return (st.mode & S_IFMT) == S_IFDIR && (st.mode & 05) == 05;
 }
 
-/* faccessat() and faccessat2(): the made-up files of /proc are readable, and
+/* faccessat() and faccessat2(): the made-up files of /proc and /proc/net are readable, and
  * so are the directories of /sys as on Linux. */
 static long do_access(long dirfd, const char* path, long mode, long flags) {
     char host[PATH_MAX];
@@ -1304,7 +1308,7 @@ static long do_access(long dirfd, const char* path, long mode, long flags) {
         sys(NR_close, fd, 0, 0, 0);
     } else {
         r = flags ? sys(NR_faccessat2, AT_FDCWD, host, mode, flags) : sys(NR_faccessat, AT_FDCWD, host, mode, 0);
-        if (r == -EACCES && !(mode & 3 /* W_OK | X_OK */) && proc_file(host) >= 0) return 0;
+        if (r == -EACCES && !(mode & 3 /* W_OK | X_OK */) && made_up(host)) return 0;
     }
     if (r == -EACCES && !(mode & 2 /* W_OK */) && readable_sysfs_dir(host)) return 0;
     return r;
