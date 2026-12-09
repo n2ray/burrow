@@ -23,20 +23,34 @@ the more-specific binding opens the real device:
 -b /dev -b /proc -b /sys
 -b TREE/dev/dri:/dev/dri
 -b /dev/kgsl-3d0:/dev/dri/renderD128
--B TREE/sys/dev/char/226:128:/sys/dev/char/226:128
--B TREE/sys/class/drm:/sys/class/drm
--B TREE/sys/devices/pci0000:00:/sys/devices/pci0000:00
 -B TREE/sys/bus/pci:/sys/bus/pci
+-B TREE/sys/dev/char:/sys/dev/char
+-B TREE/sys/class/drm:/sys/class/drm
 ```
 
-Use `-B` for sysfs: the symlinks refer to guest paths. The render node's `device`
-and `subsystem` links are absolute because that directory is reached through
-several aliases, including a binding root the no-openat2 walker trusts. Relative
-`../..` there would depend on the alias used to reach it. The actual backing
-entries make enumeration work without getdents emulation, including on the
-no-openat2 walker. This is a single-GPU facade: those bindings replace the DRM
-class and PCI bus views. Do not enable it on a machine with a real render node
-or when preserving an existing PCI inventory is required.
+**A binding's guest path cannot hold `:`**, because `-b HOST:GUEST` is split at
+the first one. The device's own names do (`/sys/dev/char/226:128`,
+`/sys/bus/pci/devices/0000:00:00.0`), so binding them directly silently produced
+a guest path cut in the middle - four of the tests here failed on exactly that,
+and the guest was seeing Android's own sysfs. The tree therefore keeps the
+device in the PCI bus tree (`sys/bus/pci/devices/0000:00:00.0/`, a directory)
+and makes the two other names absolute *guest* links to it:
+
+```
+sys/dev/char/226:128               -> /sys/bus/pci/devices/0000:00:00.0/drm/renderD128
+sys/class/drm/renderD128           -> /sys/bus/pci/devices/0000:00:00.0/drm/renderD128
+sys/bus/pci/devices/0000:00:00.0/drm/renderD128/device  -> /sys/bus/pci/devices/0000:00:00.0
+```
+
+Only the three colon-free roots are bound, and every link names a path that is
+bound, so the three names join up inside the guest. Use `-B` for sysfs: the
+links are guest paths. They are absolute because that directory is reached
+through several aliases, including a binding root the no-openat2 walker trusts;
+relative `../..` there would depend on the alias used to reach it. The actual
+backing entries make enumeration work without getdents emulation, including on
+the no-openat2 walker. This is a single-GPU facade: those bindings replace the
+DRM class and PCI bus views. Do not enable it on a machine with a real render
+node or when preserving an existing PCI inventory is required.
 
 The xdesx patch uses synthetic PCI ID `5143:0001`, display class `030000`, revision
 zero, and the same subsystem IDs. These are discovery identifiers, not a claim
@@ -81,13 +95,23 @@ bash tools/check-dri.sh
 bash /Volumes/T2/Projects/burrow-lab/check.sh "$PWD"
 ```
 
-The dedicated runner copies `/srv/rootfs.pristine` into a temporary directory,
-uses `/dev/null` as the KGSL fixture and runs Android, Linux and robust modes.
-Android mode blocks host openat2. It exercises enumeration, stat/fstat/statx,
-AT_EMPTY_PATH, relative opens, proc-fd aliases, dup/fork/exec/SCM_RIGHTS, sysfs
-links, VERSION, and stock libdrm's count/fill and FD lookup APIs when libdrm is
-installed. No lab file or pristine rootfs is modified. With this fixture all
-aliases of host `/dev/null` intentionally acquire the render identity.
+Both build and run the same three tests. `check-dri.sh` is the focused runner:
+android, linux and robust modes, and the two C unit tests outside the guest.
+`burrow-lab/check.sh` is the whole suite, and it now carries the same fixture -
+the prepared tree, `/dev/null` as `/dev/kgsl-3d0`, and stock libdrm copied into
+its rootfs copy - so `dri.py`, `kcmp.py` and `dri-libdrm.py` run there in all
+three modes instead of skipping. Android mode blocks host openat2. The tests
+exercise enumeration, stat/fstat/statx, AT_EMPTY_PATH, relative opens, proc-fd
+aliases, dup/fork/exec/SCM_RIGHTS, sysfs links, VERSION, and stock libdrm's
+count/fill and FD lookup APIs. No lab file or pristine rootfs is modified. With
+this fixture all aliases of host `/dev/null` intentionally acquire the render
+identity.
+
+`dri-libdrm.py` declares `drmVersion` (xf86drm.h, the public struct) and not the
+kernel's `drm_version`: their length fields are `int` and `size_t` respectively,
+and reading one as the other segfaults in the name pointer. libdrm is loaded
+from its absolute distribution path, and `DRI_REQUIRE_LIBDRM=1` makes its
+absence a failure rather than a skip.
 The regular lab suite runs kcmp on actual FDs. The dedicated runner also runs
 both C unit tests outside the guest, where their production sources are visible.
 

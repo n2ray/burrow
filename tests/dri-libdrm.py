@@ -25,10 +25,11 @@ class PCI(C.Structure):
 
 
 class Version(C.Structure):
+    # drmVersion (xf86drm.h), not the kernel's drm_version: the public struct's lengths are int.
     _fields_ = [('major', C.c_int), ('minor', C.c_int), ('patch', C.c_int),
-                ('name_len', C.c_size_t), ('name', C.c_void_p),
-                ('date_len', C.c_size_t), ('date', C.c_void_p),
-                ('desc_len', C.c_size_t), ('desc', C.c_void_p)]
+                ('name_len', C.c_int), ('name', C.c_char_p),
+                ('date_len', C.c_int), ('date', C.c_char_p),
+                ('desc_len', C.c_int), ('desc', C.c_char_p)]
 
 
 P = C.POINTER(Device)
@@ -67,7 +68,7 @@ assert drm.drmGetDevice2(fd, 0, C.byref(dev)) == 0
 assert dev.contents.nodes[2] == b'/dev/dri/renderD128'
 drm.drmFreeDevice(C.byref(dev))
 version = drm.drmGetVersion(fd)
-assert version and C.string_at(version.contents.name, version.contents.name_len) == b'kgsl'
+assert version and version.contents.name_len == 4 and version.contents.name == b'kgsl'
 drm.drmFreeVersion(version)
 os.close(fd)
 print('ok   stock libdrm FD lookup, render classification and KGSL version')

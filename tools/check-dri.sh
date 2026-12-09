@@ -18,9 +18,13 @@ sh "$src/tools/prepare-dri.sh" "$work/tree" 5143 0001
 binds=(-b /dev -b /proc -b /sys -b "$src/tests:/tmp/burrow-tests"
        -b /dev/null:/dev/kgsl-3d0 -b "$work/tree/dev/dri:/dev/dri"
        -b /dev/null:/dev/dri/renderD128)
-for path in /sys/dev/char/226:128 /sys/class/drm /sys/devices/pci0000:00 /sys/bus/pci; do
+# The device's own names hold ':' (/sys/dev/char/226:128), which a -b HOST:GUEST spec splits at, so only the
+# colon-free roots are bound and the tree's absolute links join them up inside the guest.
+for path in /sys/bus/pci /sys/dev/char /sys/class/drm; do
     binds+=(-B "$work/tree$path:$path")
 done
+# Stock libdrm is what the tests ask; the pristine rootfs has none, so the VM's own copy goes into this copy only.
+cp -a /usr/lib/aarch64-linux-gnu/libdrm.so.2* "$work/root/usr/lib/aarch64-linux-gnu/"
 before=$(stat -c '%t:%T' /dev/null)
 for mode in android linux robust; do
     pre=() flags=()
@@ -28,7 +32,7 @@ for mode in android linux robust; do
     [ "$mode" != robust ] || flags=(--robust)
     echo "== DRI $mode"
     "${pre[@]}" "$work/burrow" "${flags[@]}" -r "$work/root" "${binds[@]}" -- \
-        /usr/bin/env -i PATH=/usr/bin:/bin DRI_VENDOR=5143 DRI_DEVICE=0001 \
+        /usr/bin/env -i PATH=/usr/bin:/bin DRI_VENDOR=5143 DRI_DEVICE=0001 DRI_REQUIRE_LIBDRM=1 \
         /bin/sh /tmp/burrow-tests/run.sh dri.py kcmp.py dri-libdrm.py
 done
 test "$before" = "$(stat -c '%t:%T' /dev/null)"
