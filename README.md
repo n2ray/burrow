@@ -83,7 +83,13 @@ costs compare directly, the others give the order of magnitude.
 - SysV shared memory, semaphores and message queues, as files in the rootfs's
   `/tmp/.burrow-ipc` (`fakeroot-sysv` works).
 - On Android: the files of `/proc` SELinux refuses to apps, made up
-  (`/proc/version`, `/proc/stat`, `/proc/uptime`...); the guest's nameserver
+  (`/proc/version`, `/proc/stat`, `/proc/uptime`...); `/proc/self/fd/N`
+  reopened as a `dup()` of `N` when the open is refused - SELinux allows a
+  memfd through that entry only for pipes and files, and programs ask exactly
+  that question to decide whether they have memfd (Firefox's parent process
+  falls back to POSIX shared memory, while its content processes still expect
+  seals, so every tab died with "Shared memory PlatformHandle is not safe to
+  map"); the guest's nameserver
   127.0.0.53 sent to a DNS proxy of the app (`-d`); `DRM_IOCTL_VERSION` on the
   KGSL device; netlink route sockets (`bind()` and `RTM_GETLINK`, which Android
   refuses: `ip`, `getifaddrs()`).

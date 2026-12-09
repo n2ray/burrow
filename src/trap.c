@@ -1698,6 +1698,29 @@ long rename_as_root(const char* from, const char* to, long flags) {
     return r;
 }
 
+/* The number N of a /proc/self/fd/N path (also /dev/fd/N), -1 for any other path.
+ *
+ * Android's SELinux lets an app look at these entries (readlink, O_PATH) and open them when they name a pipe or a
+ * file, but refuses to reopen a memfd through one: EPERM for the process that owns it.  That answer is what programs
+ * test memfd support with - Firefox's HaveMemfd() creates a memfd and reopens it read-only through /proc/self/fd
+ * (ipc/glue/SharedMemoryPlatform_posix.cpp, DupReadOnly) - and a session where it is refused has the browser's
+ * parent on POSIX shm while its content processes, which skip that test, still expect seals: every tab dies with
+ * "Shared memory PlatformHandle is not safe to map".  Reopening a descriptor the process already holds needs no
+ * permission the process does not have, so the caller makes it a dup(); see NR_openat below. */
+static long procfd_of(const char* guest) {
+    static const char via_proc[] = "/proc/self/fd/", via_dev[] = "/dev/fd/";
+    const char* n = 0;
+    if (starts_with(guest, via_proc)) n = guest + sizeof via_proc - 1;
+    else if (starts_with(guest, via_dev)) n = guest + sizeof via_dev - 1;
+    if (!n || !*n) return -1;
+    long fd = 0;
+    for (; *n; n++) {
+        if (*n < '0' || *n > '9' || fd > 1000000) return -1;
+        fd = fd * 10 + (*n - '0');
+    }
+    return fd;
+}
+
 static long emulate(long nr, const uint64_t* x) {
     long dirfd = (long) (int) x[0];
     const char* path = (const char*) x[1];
@@ -1729,6 +1752,15 @@ static long emulate(long nr, const uint64_t* x) {
         char resolved[PATH_MAX];
         r = to_host(guest, follow, host, resolved);
         if (r >= 0) r = l2s_path_fd(open_as_root(NR_openat, host, flags, flags, (long) x[3]), flags);
+        if (r < 0 && (r == -EACCES || r == -EPERM) && (flags & 3) == 0 /* O_RDONLY */ && !(flags & O_PATH)) {
+            /* A descriptor of this process, reopened through its /proc entry and refused (a memfd, procfd_of): it is
+             * already ours, so a dup() of it is the file the caller asked for.  Its access mode stays the target's. */
+            long n = procfd_of(guest);
+            if (n >= 0) {
+                long d = sys(NR_fcntl, n, (flags & O_CLOEXEC) ? 1030 /* F_DUPFD_CLOEXEC */ : 0 /* F_DUPFD */, 0, 0);
+                if (d >= 0) return d;
+            }
+        }
         if (r >= 0 && (flags & O_PATH)) note_opened(r, resolved);
         if (r == -EACCES && same(guest, "/proc/net/tcp")) return steam_tcp_open(guest, flags);
         return r;
