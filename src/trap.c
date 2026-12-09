@@ -26,7 +26,7 @@ static const uint16_t trapped[] = {
     NR_setregid, NR_setgid, NR_setreuid, NR_setuid, NR_setresuid, NR_getresuid, NR_setresgid, NR_getresgid,
     NR_setfsuid, NR_setfsgid, NR_getgroups, NR_setgroups, NR_uname, NR_getuid, NR_geteuid, NR_getgid, NR_getegid, NR_bind, NR_connect,
     NR_execve, NR_renameat2, NR_execveat, NR_statx, NR_openat2, NR_faccessat2, NR_fchmodat2, NR_sendmsg,
-    NR_recvfrom, NR_getsockname, NR_getpeername, NR_shmget, NR_shmctl, NR_shmat, NR_shmdt, NR_chroot,
+    NR_getsockname, NR_getpeername, NR_shmget, NR_shmctl, NR_shmat, NR_shmdt, NR_chroot,
     NR_semget, NR_semctl, NR_semtimedop, NR_semop, NR_msgget, NR_msgctl, NR_msgrcv, NR_msgsnd,
     NR_kcmp,
     NR_clone3, /* ENOSYS, as under Android: CLONE_CLEAR_SIGHAND would drop our handler */
@@ -83,7 +83,7 @@ long install_filter(void) {
      * uncacheable, and every syscall would run the whole filter. Stage 2 is for the others. */
     static const uint16_t conditional[] = {NR_ioctl, NR_ppoll, NR_epoll_pwait, NR_epoll_pwait2, NR_pselect6,
                                            NR_lseek, NR_getsockopt, NR_socket, NR_prctl, NR_clone,
-                                           NR_mprotect, NR_sendto, NR_mmap /* last: only with --robust */};
+                                           NR_mprotect, NR_sendto, NR_recvfrom, NR_mmap /* last: only with --robust */};
     enum { N_COND = sizeof(conditional) / sizeof(*conditional), N_MAX = N_TRAPPED + N_ROBUST };
     _Static_assert(N_COND + N_MAX < 255, "jt is 8 bit");
     uint16_t trapping[N_MAX];
@@ -92,7 +92,7 @@ long install_filter(void) {
     if (cfg.robust) memcpy(trapping + n_trap, robust_only, sizeof robust_only), n_trap += N_ROBUST;
     else n_cond--;
     unsigned n_watched = n_cond + n_trap;
-    struct sock_filter f[12 + N_COND + 2 * N_MAX + 94];
+    struct sock_filter f[12 + N_COND + 2 * N_MAX + 101];
     int i = 0;
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 4}; /* arch */
     f[i++] = (struct sock_filter){JEQ, 1, 0, AUDIT_ARCH_AARCH64};
@@ -186,6 +186,16 @@ long install_filter(void) {
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
     /* sendto() with a destination only: do_sendto() rewrites nothing without one (send() on a connected socket). */
     f[i++] = (struct sock_filter){JEQ, 0, 6, NR_sendto};
+    f[i++] = (struct sock_filter){LD_ABS, 0, 0, 48}; /* args[4], low half */
+    f[i++] = (struct sock_filter){JEQ, 0, 3, 0};
+    f[i++] = (struct sock_filter){LD_ABS, 0, 0, 52}; /* high half */
+    f[i++] = (struct sock_filter){JEQ, 0, 1, 0};
+    f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
+    f[i++] = (struct sock_filter){RET, 0, 0, RET_TRAP | TRAP_DATA};
+    /* recvfrom() with an address only: do_recvfrom() rewrites the DNS proxy's sender, and
+     * netlink.c queues its answers. recv() on any socket passes (Firefox's and curl's
+     * network, PipeWire, bwrap's netlink ACK): ~2 us less a call on the phone. */
+    f[i++] = (struct sock_filter){JEQ, 0, 6, NR_recvfrom};
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 48}; /* args[4], low half */
     f[i++] = (struct sock_filter){JEQ, 0, 3, 0};
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 52}; /* high half */
@@ -437,11 +447,7 @@ static long do_statfs(long nr, const uint64_t* x) {
         if ((r = sys(NR_statfs, host, x[1], 0, 0)) < 0) return r;
     } else {
         if ((r = sys(NR_fstatfs, x[0], x[1], 0, 0)) < 0) return r;
-        char link[32] = "/proc/self/fd/";
-        format_unsigned(link + 14, (unsigned long) x[0]);
-        long n = sys(NR_readlinkat, AT_FDCWD, link, host, PATH_MAX - 1);
-        if (n <= 0) return 0;
-        host[n] = 0;
+        if (fd_path((long) x[0], host, PATH_MAX) <= 0) return 0;
     }
     long* type = (long*) x[1]; /* f_type, the first field */
     if (*type == SYSFS_MAGIC || *type == CGROUP2_MAGIC || host[0] != '/' || !guest_sees(host) ||
@@ -978,11 +984,8 @@ long emulate_execve(long dirfd, const char* path, char* const* argv, char* const
     if (path == 0) return -EFAULT;
     head[0] = argv != 0 ? argv[0] : 0;
     if (empty(path) && (flags & AT_EMPTY_PATH)) {
-        char link[32] = "/proc/self/fd/";
-        format_unsigned(link + 14, (unsigned long) (int) dirfd);
-        r = sys(NR_readlinkat, AT_FDCWD, link, host, PATH_MAX - 1);
+        r = fd_path((int) dirfd, host, PATH_MAX);
         if (r < 0) return -EBADF;
-        host[r] = 0;
         r = host_to_guest(host, guest, PATH_MAX);
     } else {
         if (path[0] == 0) return -ENOENT;
@@ -1243,11 +1246,8 @@ static long l2s_path_fd(long fd, long flags) {
     struct kstat st;
     if (fd < 0 || (flags & (O_PATH | O_NOFOLLOW)) != (O_PATH | O_NOFOLLOW)) return fd;
     if (sys(NR_fstat, fd, &st, 0, 0) < 0 || (st.mode & S_IFMT) != S_IFLNK) return fd;
-    char link[32] = "/proc/self/fd/", host[PATH_MAX], final[PATH_MAX];
-    format_unsigned(link + 14, (unsigned long) fd);
-    long n = sys(NR_readlinkat, AT_FDCWD, link, host, PATH_MAX - 1);
-    if (n <= 0) return fd;
-    host[n] = 0;
+    char host[PATH_MAX], final[PATH_MAX];
+    if (fd_path(fd, host, PATH_MAX) <= 0) return fd;
     if (!l2s_file(host, final)) return fd;
     long r = sys(NR_openat, AT_FDCWD, final, flags, 0);
     if (r < 0) return fd;
@@ -1293,11 +1293,9 @@ static int may_mount(void) { return id(EUID) == 0 || own_namespace; }
 /* note_path() of the directory @fd, opened by the guest path @guest in a process that mounts. */
 static void note_opened(long fd, const char* guest) {
     if (!own_namespace) return;
-    char link[32] = "/proc/self/fd/", host[PATH_MAX];
-    format_unsigned(link + 14, (unsigned long) fd);
-    long n = sys(NR_readlinkat, AT_FDCWD, link, host, PATH_MAX - 1);
+    char host[PATH_MAX];
+    long n = fd_path(fd, host, PATH_MAX);
     if (n <= 0 || host[0] != '/') return;
-    host[n] = 0;
     note_path(host, guest);
 }
 
@@ -1337,12 +1335,9 @@ static long behind_fd(char* host) {
     if (!starts_with(host, "/proc/")) return 0;
     long fd = sys(NR_openat, AT_FDCWD, host, O_PATH | O_CLOEXEC, 0);
     if (fd < 0) return fd;
-    char link[32] = "/proc/self/fd/";
-    format_unsigned(link + 14, (unsigned long) fd);
-    long n = sys(NR_readlinkat, AT_FDCWD, link, host, PATH_MAX - 1);
+    long n = fd_path(fd, host, PATH_MAX);
     sys(NR_close, fd, 0, 0, 0);
     if (n <= 0 || host[0] != '/') return -ENOENT;
-    host[n] = 0;
     return 0;
 }
 
@@ -1528,13 +1523,10 @@ static long do_chroot(const char* path) {
     if (r < 0) return r;
     long fd = sys(NR_openat, AT_FDCWD, host, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
     if (fd < 0) return fd;
-    char link[32] = "/proc/self/fd/";
-    format_unsigned(link + 14, (unsigned long) fd);
-    long n = sys(NR_readlinkat, AT_FDCWD, link, root, sizeof(root) - 1);
+    long n = fd_path(fd, root, sizeof(root));
     sys(NR_close, fd, 0, 0, 0);
     if (n <= 0) return n < 0 ? n : -ENOENT;
     if (n == (long) sizeof(root) - 1) return -ENAMETOOLONG;
-    root[n] = 0;
     long g = length_of(guest);
     if (g == 1) return 0; /* "/" */
     /* shortcut: other threads may resolve a path meanwhile; chroot() comes before them in practice. */
@@ -1823,11 +1815,8 @@ static long emulate(long nr, const uint64_t* x) {
         long r;
         if (empty(path) && (flags & AT_EMPTY_PATH)) {
             /* The file of descriptor @dirfd, by its host path: an unnamed one (O_TMPFILE) cannot get a name. */
-            char link[32] = "/proc/self/fd/";
-            format_unsigned(link + 14, (unsigned long) dirfd);
-            r = sys(NR_readlinkat, AT_FDCWD, link, from, PATH_MAX - 1);
+            r = fd_path(dirfd, from, PATH_MAX);
             if (r < 0) return r == -ENOENT ? -EBADF : r;
-            from[r] = 0;
             if (from[0] != '/' || (r > 10 && same(from + r - 10, " (deleted)"))) return -ENOENT;
             flags = 0;
         } else {
