@@ -148,7 +148,8 @@ as that user anyway.
   `ENOSYS`: programs fall back.
 - Chromium's own sandbox does not work (`--no-sandbox`); Electron apps do.
 - Mounts are bindings of the process: read-only mounts and tmpfs sizes are not
-  enforced, and a mount does not show in `/proc/self/mountinfo`.
+  enforced. `/proc/<pid>/mounts` and `/proc/<pid>/mountinfo` are made from the
+  bindings; a mount a guest makes itself is in neither.
 
 ## Tests
 

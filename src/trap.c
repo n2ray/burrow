@@ -1179,6 +1179,7 @@ static void relock_dir(const char* dir, uint32_t mode) {
  * of. bwrap looks every bind mount it made up there, to mount it again with
  * its flags. */
 static int own_mountinfo(const char* host);
+static int guest_mounts_file(const char* host);
 
 static char* mount_field(char* at, const char* end, const char* path) {
     for (; *path != 0 && at + 5 < end; path++) {
@@ -1238,6 +1239,7 @@ static long open_as_root(long nr, const char* host, long flags, long a, long b) 
     if (!(flags & O_PATH) && proc_maps(host)) return proc_maps_open(host, flags);
     if (!(flags & O_PATH) && proc_status(host)) return proc_status_open(host, flags);
     if (!(flags & O_PATH) && own_mountinfo(host)) return mountinfo_open(flags);
+    if (!(flags & O_PATH) && guest_mounts_file(host)) return proc_mounts_open(host, flags);
     long r = open_waits(host, flags) ? waiting(nr, AT_FDCWD, (long) host, a, b, 0, 0) : sys(nr, AT_FDCWD, host, a, b);
     if (r == -ELOOP && (flags & O_NOFOLLOW) && !(flags & O_PATH)) {
         /* A faked hard link is its file, also unfollowed (ostree's checkouts). */
@@ -1335,6 +1337,11 @@ static int own_mountinfo(const char* host) {
     long n = length_of(host);
     return own_namespace && starts_with(host, "/proc/") && n > 10 && same(host + n - 10, "/mountinfo");
 }
+
+/* /proc/<pid>/mounts and mountinfo of a process that did not unshare: the
+ * guest's, from cfg.binds (proc_mounts() in procfs.c). One that did keeps
+ * own_mountinfo(), which knows the mounts it made and cfg.binds cannot. */
+static int guest_mounts_file(const char* host) { return !own_namespace && proc_mounts(host); }
 
 static long do_unshare(long flags) {
     if (flags & (0x00020000 /* CLONE_NEWNS */ | 0x10000000 /* CLONE_NEWUSER */)) own_namespace = 1;
