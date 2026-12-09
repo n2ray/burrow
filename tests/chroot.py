@@ -76,6 +76,48 @@ finally:
     os.close(done_w)
     os.waitpid(pid, 0)
 os.close(ready_r)
+
+# A chroot() into a directory of a binding, not of the rootfs: every session binds /dev, and the
+# desktop's own sessions bind /tmp. Its root is outside this one, and /proc/<pid>/root shows it.
+b = tempfile.mkdtemp(prefix="burrow-chroot.", dir="/dev/shm")
+os.makedirs(b + "/etc")
+with open(b + "/etc/marker", "w") as out:
+    out.write("bound")
+ready_r, ready_w = os.pipe()  # the child says it chrooted, and found its files
+release_r, release_w = os.pipe()  # this process releases it once it has looked
+pid = harness.fork()
+if pid == 0:
+    os.close(ready_r)
+    os.close(release_w)
+    os.chroot(b)
+    os.chdir("/")
+    good = sorted(os.listdir("/")) == ["etc"] and open("/etc/marker").read() == "bound"
+    os.write(ready_w, b"x" if good else b"!")
+    os.read(release_r, 1)  # this process is done with /proc/<pid>/root
+    os._exit(0 if good else 1)
+os.close(ready_w)
+os.close(release_r)
+try:
+    started = os.read(ready_r, 1)
+    ok(started == b"x", "a chroot() into a directory of a binding: the new root and its files")
+    if started == b"x":
+        try:
+            found = open("/proc/%d/root/etc/marker" % pid).read()
+        except OSError as e:
+            found = str(e)
+        ok(found == "bound", "/proc/<pid>/root of a process that chroot()ed into a binding"
+                             + ("" if found == "bound" else ": " + found))
+finally:
+    # The child waits for this byte: whatever happened above, it is not left waiting for it.
+    try:
+        os.write(release_w, b"x")
+    except OSError:
+        pass
+    os.close(release_w)
+    os.close(ready_r)
+ok(os.waitpid(pid, 0)[1] == 0, "a chroot() into a binding: the child ran its checks")
+shutil.rmtree(b, ignore_errors=True)
+
 libc = ctypes.CDLL(None, use_errno=True)
 libc.shmat.restype = ctypes.c_void_p
 segment = libc.shmget(0, 4096, 0o1600)  # IPC_PRIVATE, IPC_CREAT
