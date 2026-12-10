@@ -53,6 +53,7 @@ struct sock_filter {
 #define JEQ 0x15    /* BPF_JMP | BPF_JEQ | BPF_K */
 #define JGE 0x35    /* BPF_JMP | BPF_JGE | BPF_K */
 #define JSET 0x45   /* BPF_JMP | BPF_JSET | BPF_K */
+#define AND 0x54    /* BPF_ALU | BPF_AND | BPF_K */
 /* CLONE_NEWTIME, NEWNS, NEWCGROUP, NEWUTS, NEWIPC, NEWUSER, NEWPID, NEWNET */
 #define CLONE_NAMESPACES 0x7e020080u
 #define RET 0x06    /* BPF_RET | BPF_K */
@@ -145,8 +146,9 @@ long install_filter(void) {
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
     /* ioctl(DRM_IOCTL_VERSION): the render node is KGSL, see do_drm_version().
      * The termios2 ioctls (glibc 2.42+): Android's SELinux refuses them, see do_termios2().
-     * The interface ioctls (SIOCGIFNAME up to SIOCGIFCOUNT), see do_interface(). */
-    f[i++] = (struct sock_filter){JEQ, 0, 10, NR_ioctl};
+     * The interface ioctls (SIOCGIFNAME up to SIOCGIFCOUNT), see do_interface().
+     * A V4L2 ioctl (type 'V' in bits 8 to 15): the phone's cameras, see video_ioctl(). */
+    f[i++] = (struct sock_filter){JEQ, 0, 14, NR_ioctl};
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 24}; /* args[1], low half */
     f[i++] = (struct sock_filter){JEQ, 6, 0, DRM_IOCTL_VERSION};
     f[i++] = (struct sock_filter){JEQ, 5, 0, TCGETS2};
@@ -155,6 +157,10 @@ long install_filter(void) {
     f[i++] = (struct sock_filter){JEQ, 2, 0, TCSETSF2};
     f[i++] = (struct sock_filter){JGE, 0, 2, SIOCGIFNAME};
     f[i++] = (struct sock_filter){JGE, 1, 0, SIOCGIFCOUNT + 1};
+    f[i++] = (struct sock_filter){RET, 0, 0, RET_TRAP | TRAP_DATA};
+    f[i++] = (struct sock_filter){LD_ABS, 0, 0, 24};
+    f[i++] = (struct sock_filter){AND, 0, 0, 0xff00};
+    f[i++] = (struct sock_filter){JEQ, 0, 1, 0x5600};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_TRAP | TRAP_DATA};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
     /* The waits that swap in a signal mask, only with one (see wait_masked()). */
@@ -553,6 +559,12 @@ static long stat_host(long dirfd, const char* path, int follow, char* host, stru
  * the real one, so open(), stat() and access() have to answer for it alike. */
 static int made_up(const char* host) { return proc_file(host) >= 0 || netstat_file(host) >= 0; }
 
+/* Whether @path, seen from @dirfd, is one of the phone's cameras (/dev/videoN): its node, or -1. */
+static int video_node_of(long dirfd, const char* path) {
+    char guest[PATH_MAX];
+    return guest_absolute(dirfd, path, guest) < 0 ? -1 : video_node(guest);
+}
+
 /* stat() and lstat(): a faked hard link shows as its file. The last
  * component is looked at unfollowed first: most are no symlink, and that one
  * call answers both. */
@@ -563,6 +575,10 @@ static long do_stat(long dirfd, const char* path, struct kstat* st, long flags) 
     } else {
         char host[PATH_MAX];
         r = stat_host(dirfd, path, 0, host, st);
+        if (r == -ENOENT) {
+            int camera = video_node_of(dirfd, path);
+            if (camera >= 0 && video_stat(camera, st)) r = 0;
+        }
         if (r == -EACCES && made_up(host)) r = proc_stat(st);
         if (r == 0 && (st->mode & S_IFMT) == S_IFLNK && !l2s_stat(host, st) && !(flags & AT_SYMLINK_NOFOLLOW))
             r = stat_host(dirfd, path, 1, host, st);
@@ -592,6 +608,10 @@ static long do_statx(long dirfd, const char* path, long flags, long mask, struct
         char host[PATH_MAX];
         long nofollow = (flags & ~AT_EMPTY_PATH) | AT_SYMLINK_NOFOLLOW;
         r = statx_host(dirfd, path, 0, flags, mask | 1 /* STATX_TYPE */, host, stx);
+        if (r == -ENOENT) {
+            int camera = video_node_of(dirfd, path);
+            if (camera >= 0 && video_statx(camera, mask, stx)) r = 0;
+        }
         if (r == -EACCES && made_up(host)) r = proc_statx(stx);
         if (r == 0 && (stx->mode & S_IFMT) == S_IFLNK && !l2s_statx(host, nofollow, mask, stx) &&
             !(flags & AT_SYMLINK_NOFOLLOW))
@@ -1310,6 +1330,10 @@ static long do_access(long dirfd, const char* path, long mode, long flags) {
         r = flags ? sys(NR_faccessat2, AT_FDCWD, host, mode, flags) : sys(NR_faccessat, AT_FDCWD, host, mode, 0);
         if (r == -EACCES && !(mode & 3 /* W_OK | X_OK */) && made_up(host)) return 0;
     }
+    if (r == -ENOENT) {
+        int camera = video_node_of(dirfd, path);
+        if (camera >= 0 && video_exists(camera)) return 0;
+    }
     if (r == -EACCES && !(mode & 2 /* W_OK */) && readable_sysfs_dir(host)) return 0;
     return r;
 }
@@ -1754,6 +1778,9 @@ static long emulate(long nr, const uint64_t* x) {
         if (!*path) return -ENOENT;
         long r = guest_absolute(dirfd, path, guest);
         if (r < 0) return r;
+        /* The phone's cameras: /dev/videoN is the session's camera service's, not a file of the phone's /dev. */
+        int camera = video_node(guest);
+        if (camera >= 0) return video_open(camera, flags);
         r = open_direct(guest, flags, (long) x[3]);
         if (r != -ELOOP && r != -EINVAL && r != -EACCES) return l2s_path_fd(r, flags);
         int follow = !(flags & O_NOFOLLOW) && (flags & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL);
@@ -1798,7 +1825,7 @@ static long emulate(long nr, const uint64_t* x) {
         long r;
         do r = sys(NR_getdents64, x[0], x[1], x[2], 0);
         while (r > 0 && (r = l2s_dirents(dirfd, (char*) x[1], r)) == 0); /* 0 would end the listing */
-        return r;
+        return video_dirents((long) x[0], (char*) x[1], (long) x[2], r); /* /dev: the phone's cameras too */
     }
     case NR_newfstatat: return do_stat(dirfd, path, (struct kstat*) x[2], (long) x[3]);
     case NR_fstat: {
@@ -1956,6 +1983,7 @@ static long emulate(long nr, const uint64_t* x) {
     case NR_getsockopt: return do_peercred(x);
     case NR_ioctl:
         if ((uint32_t) x[1] == DRM_IOCTL_VERSION) return do_drm_version(x);
+        if (((uint32_t) x[1] & 0xff00) == 0x5600) return video_ioctl((long) x[0], (uint32_t) x[1], (void*) x[2]);
         return (uint32_t) x[1] >= SIOCGIFNAME && (uint32_t) x[1] <= SIOCGIFCOUNT ? do_interface(x) : do_termios2(x);
     case NR_shmget:
     case NR_shmctl:

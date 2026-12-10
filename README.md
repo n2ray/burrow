@@ -94,6 +94,11 @@ costs compare directly, the others give the order of magnitude.
   127.0.0.53 sent to a DNS proxy of the app (`-d`); `DRM_IOCTL_VERSION` on the
   KGSL device; netlink route sockets (`bind()` and `RTM_GETLINK`, which Android
   refuses: `ip`, `getifaddrs()`).
+- The phone's cameras, as `/dev/video0` and up: the V4L2 ioctls of such a
+  descriptor are answered by the session's camera service (`/tmp/xdesk-video.sock`),
+  a `memfd` of that service's is the descriptor's ring, and the nodes are in
+  `/dev`'s listing and are character devices 81:* to `stat()`. Burrow knows no
+  V4L2: the service does (which cameras, their formats, the frames).
 - The host name: `uname()` gives the guest's `/etc/hostname`, read when Burrow
   starts, as a system sets it at boot (Android's is `localhost`).
 - Go programs (goroutine stacks, async preemption) and programs with their own

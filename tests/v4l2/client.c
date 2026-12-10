@@ -1,0 +1,222 @@
+/*
+ * The phone's cameras, seen as a program sees them: /dev/video0 in /dev's listing, a character device 81:0, and
+ * the V4L2 calls Chrome makes (QUERYCAP, ENUM_FMT, ENUM_FRAMESIZES, S_FMT, REQBUFS, QUERYBUF, mmap, QBUF,
+ * STREAMON, poll, DQBUF) - here inside Burrow, against a fake phone that streams a fixed pattern.
+ *
+ *   a.out packed WIDTH HEIGHT    the app sends frames already in the guest's format: NV12, luma 0x40, chroma 0x80
+ *   a.out planes WIDTH HEIGHT    the app's YUV planes, upright: luma 0x20 in the top-left eighth, 0xc0 elsewhere
+ *   a.out rotated WIDTH HEIGHT   the same, turned 180 degrees: the mark is in the bottom-right
+ */
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/videodev2.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <unistd.h>
+
+static int failures;
+
+static void ok(const char *what) { printf("ok %s\n", what); }
+static void fail(const char *what, const char *why) { printf("FAIL %s: %s\n", what, why); failures++; }
+
+static int control(const char *what, int fd, unsigned long cmd, void *arg)
+{
+    if (ioctl(fd, cmd, arg) < 0) {
+        printf("FAIL %s: %s\n", what, strerror(errno));
+        failures++;
+        return -1;
+    }
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    const char *mode = argc > 1 ? argv[1] : "packed";
+    unsigned width = argc > 2 ? (unsigned)atoi(argv[2]) : 1280;
+    unsigned height = argc > 3 ? (unsigned)atoi(argv[3]) : 720;
+
+    /* a camera plugged in while the session runs: the app announces it, and the node is there */
+    if (!strcmp(mode, "usb")) {
+        sleep(6);
+        int entries = 0;
+        DIR *d = opendir("/dev");
+        for (struct dirent *e; d && (e = readdir(d));)
+            if (!strncmp(e->d_name, "video", 5)) entries++;
+        if (d) closedir(d);
+        if (entries != 3) {
+            char why[64];
+            snprintf(why, sizeof why, "%d video* entries", entries);
+            fail("a camera plugged in: three nodes in /dev", why);
+            return 1;
+        }
+        int usb = open("/dev/video2", O_RDWR);
+        if (usb < 0) {
+            fail("a camera plugged in: /dev/video2 opens", strerror(errno));
+            return 1;
+        }
+        struct v4l2_capability cap = {0};
+        if (!control("QUERYCAP of the camera plugged in", usb, VIDIOC_QUERYCAP, &cap) &&
+            !strcmp((char *)cap.card, "USB camera"))
+            ok("a camera plugged in while the session ran: /dev/video2 is the USB camera");
+        else
+            fail("a camera plugged in while the session ran", (char *)cap.card);
+        close(usb);
+        return failures != 0;
+    }
+
+    /* a) the node, as /dev and stat() show it */
+    int found = 0;
+    DIR *dev = opendir("/dev");
+    for (struct dirent *e; dev && (e = readdir(dev));)
+        if (!strncmp(e->d_name, "video", 5)) found++;
+    if (dev) closedir(dev);
+    if (found == 2) ok("/dev lists the phone's two cameras");
+    else {
+        char why[64];
+        snprintf(why, sizeof why, "%d video* entries", found);
+        fail("/dev lists the phone's two cameras", why);
+    }
+    struct stat st;
+    if (stat("/dev/video0", &st) == 0 && S_ISCHR(st.st_mode) && major(st.st_rdev) == 81 && minor(st.st_rdev) == 0)
+        ok("stat(/dev/video0): character device 81:0");
+    else
+        fail("stat(/dev/video0): character device 81:0", strerror(errno));
+
+    /* b) the device as V4L2 describes itself */
+    int fd = open("/dev/video0", O_RDWR);
+    if (fd < 0) {
+        printf("FAIL open /dev/video0: %s\n", strerror(errno));
+        return 1;
+    }
+    struct v4l2_capability cap = {0};
+    if (!control("QUERYCAP", fd, VIDIOC_QUERYCAP, &cap)) {
+        if (!strcmp((char *)cap.driver, "xdesk") && !strcmp((char *)cap.card, "Phone back camera") &&
+            (cap.capabilities & V4L2_CAP_VIDEO_CAPTURE) && (cap.capabilities & V4L2_CAP_STREAMING))
+            ok("QUERYCAP: xdesk, \"Phone back camera\", capture and streaming");
+        else {
+            char why[128];
+            snprintf(why, sizeof why, "driver '%s' card '%s' caps %08x", (char *)cap.driver, (char *)cap.card,
+                     cap.capabilities);
+            fail("QUERYCAP", why);
+        }
+    }
+    int formats = 0;
+    for (struct v4l2_fmtdesc d = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE}; ioctl(fd, VIDIOC_ENUM_FMT, &d) == 0; d.index++) {
+        if (d.index == 0 && d.pixelformat != V4L2_PIX_FMT_NV12) fail("ENUM_FMT 0 is NV12", (char *)d.description);
+        formats++;
+    }
+    if (formats == 2) ok("ENUM_FMT: NV12 and YUYV");
+    else fail("ENUM_FMT: NV12 and YUYV", "another count");
+    struct v4l2_frmsizeenum fs = {.pixel_format = V4L2_PIX_FMT_NV12};
+    if (ioctl(fd, VIDIOC_ENUM_FRAMESIZES, &fs) == 0 && fs.type == V4L2_FRMSIZE_TYPE_DISCRETE &&
+        fs.discrete.width >= 640 && fs.discrete.height >= 480)
+        ok("ENUM_FRAMESIZES: the camera's own sizes");
+    else
+        fail("ENUM_FRAMESIZES: the camera's own sizes", "none");
+    struct v4l2_frmivalenum fi = {.pixel_format = V4L2_PIX_FMT_NV12, .width = fs.discrete.width, .height = fs.discrete.height};
+    if (ioctl(fd, VIDIOC_ENUM_FRAMEINTERVALS, &fi) == 0 && fi.discrete.denominator == 30)
+        ok("ENUM_FRAMEINTERVALS: 1/30");
+    else
+        fail("ENUM_FRAMEINTERVALS: 1/30", "none");
+    struct v4l2_format f = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE};
+    if (!control("G_FMT", fd, VIDIOC_G_FMT, &f) && f.fmt.pix.pixelformat == V4L2_PIX_FMT_NV12 &&
+        f.fmt.pix.sizeimage == f.fmt.pix.width * f.fmt.pix.height * 3 / 2)
+        ok("G_FMT: the default, NV12");
+    else
+        fail("G_FMT: the default, NV12", "another format");
+    f.fmt.pix.pixelformat = V4L2_PIX_FMT_NV12;
+    f.fmt.pix.width = width;
+    f.fmt.pix.height = height;
+    if (control("S_FMT", fd, VIDIOC_S_FMT, &f) == 0 && f.fmt.pix.width == width && f.fmt.pix.height == height)
+        ok("S_FMT: what was asked for");
+    else
+        fail("S_FMT: what was asked for", "adjusted");
+
+    /* c) buffers, as a browser asks for them, and the frames */
+    struct v4l2_requestbuffers rb = {.count = 4, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP};
+    if (control("REQBUFS", fd, VIDIOC_REQBUFS, &rb)) return 1;
+    if (rb.count != 4) fail("REQBUFS: 4 buffers", "another count");
+    void *map[4];
+    size_t length = 0;
+    for (unsigned i = 0; i < rb.count; i++) {
+        struct v4l2_buffer b = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP, .index = i};
+        if (control("QUERYBUF", fd, VIDIOC_QUERYBUF, &b)) return 1;
+        map[i] = mmap(NULL, b.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, b.m.offset);
+        if (map[i] == MAP_FAILED) {
+            fail("mmap of a buffer", strerror(errno));
+            return 1;
+        }
+        length = b.length;
+        if (control("QBUF", fd, VIDIOC_QBUF, &b)) return 1;
+    }
+    ok("four buffers, mapped and queued");
+    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    if (control("STREAMON", fd, VIDIOC_STREAMON, &type)) return 1;
+
+    int frames = 0;
+    for (int n = 0; n < 10; n++) {
+        struct pollfd p = {fd, POLLIN, 0};
+        if (poll(&p, 1, 3000) <= 0) {
+            fail("poll for a frame", "nothing came");
+            break;
+        }
+        /* the descriptor is a memfd: it is always readable, and DQBUF is where a frame is waited for */
+        struct v4l2_buffer b = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP};
+        if (control("DQBUF", fd, VIDIOC_DQBUF, &b)) break;
+        const unsigned char *y = map[b.index];
+        if (strcmp(mode, "packed") == 0) {
+            const unsigned char *uv = y + width * height;
+            if (b.bytesused != width * height * 3 / 2 || y[0] != 0x40 || y[width * height - 1] != 0x40 || uv[0] != 0x80) {
+                char why[64];
+                snprintf(why, sizeof why, "y=%02x uv=%02x used=%u", y[0], uv[0], b.bytesused);
+                fail("the frame the phone sent, as it is", why);
+                break;
+            }
+        } else {
+            /* a mark at the top left, turned 180 with the picture, grown to the size asked for */
+            long mark_x = strcmp(mode, "rotated") ? 0 : (long)width - 1;
+            long mark_y = strcmp(mode, "rotated") ? 0 : (long)height - 1;
+            unsigned char in = y[mark_y * width + mark_x], out = y[(height - 1 - mark_y) * width + (width - 1 - mark_x)];
+            /* the source's mark covers the first eighth of each side; the picture is scaled to the size asked for */
+            if (in != 0x20 || out != 0xc0) {
+                char why[64];
+                snprintf(why, sizeof why, "mark %02x, elsewhere %02x", in, out);
+                fail(strcmp(mode, "rotated") ? "the app's planes, fitted" : "the app's planes, turned", why);
+                break;
+            }
+        }
+        if (control("QBUF again", fd, VIDIOC_QBUF, &b)) break;
+        frames++;
+    }
+    if (frames == 10) ok("ten frames dequeued and queued again");
+
+    /* d) one camera, one program streaming it */
+    int second = open("/dev/video0", O_RDWR);
+    if (second >= 0) {
+        struct v4l2_requestbuffers rb2 = {.count = 2, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP};
+        ioctl(second, VIDIOC_REQBUFS, &rb2);
+        struct v4l2_buffer b = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP, .index = 0};
+        ioctl(second, VIDIOC_QBUF, &b);
+        int t2 = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        if (ioctl(second, VIDIOC_STREAMON, &t2) < 0 && errno == EBUSY) ok("a second program streaming the camera: EBUSY");
+        else fail("a second program streaming the camera: EBUSY", "it was let in");
+        close(second);
+    }
+
+    if (control("STREAMOFF", fd, VIDIOC_STREAMOFF, &type)) failures++;
+    for (unsigned i = 0; i < rb.count; i++) munmap(map[i], length);
+    close(fd);
+    if (failures) {
+        printf("FAILED %d\n", failures);
+        return 1;
+    }
+    printf("all passed\n");
+    return 0;
+}
