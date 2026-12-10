@@ -146,6 +146,18 @@ int main(int argc, char **argv)
         return failures != 0;
     }
 
+    struct v4l2_input input = {.index = 0};
+    if (ioctl(fd, VIDIOC_ENUMINPUT, &input) == 0 && !strcmp((char *)input.name, "Camera") &&
+        input.type == V4L2_INPUT_TYPE_CAMERA) {
+        struct v4l2_input second = {.index = 1};
+        if (ioctl(fd, VIDIOC_ENUMINPUT, &second) < 0 && errno == EINVAL)
+            ok("ENUMINPUT: one input, the camera");
+        else
+            fail("ENUMINPUT: one input, the camera", "a second one");
+    } else {
+        fail("ENUMINPUT: one input, the camera", strerror(errno));
+    }
+
     int formats = 0;
     for (struct v4l2_fmtdesc d = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE}; ioctl(fd, VIDIOC_ENUM_FMT, &d) == 0; d.index++) {
         if (d.index == 0 && d.pixelformat != V4L2_PIX_FMT_NV12) fail("ENUM_FMT 0 is NV12", (char *)d.description);
