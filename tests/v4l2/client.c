@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <linux/videodev2.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +26,7 @@ static int failures;
 
 static void ok(const char *what) { printf("ok %s\n", what); }
 static void fail(const char *what, const char *why) { printf("FAIL %s: %s\n", what, why); failures++; }
+static void nothing(int sig) { (void)sig; }
 
 static int control(const char *what, int fd, unsigned long cmd, void *arg)
 {
@@ -38,6 +40,7 @@ static int control(const char *what, int fd, unsigned long cmd, void *arg)
 
 int main(int argc, char **argv)
 {
+    setvbuf(stdout, NULL, _IOLBF, 0); /* a test that hangs still says where it got to */
     const char *mode = argc > 1 ? argv[1] : "packed";
     unsigned width = argc > 2 ? (unsigned)atoi(argv[2]) : 1280;
     unsigned height = argc > 3 ? (unsigned)atoi(argv[3]) : 720;
@@ -107,6 +110,42 @@ int main(int argc, char **argv)
             fail("QUERYCAP", why);
         }
     }
+    /* a camera that sends nothing: DQBUF waits, a signal interrupts it, and STREAMOFF still ends the stream */
+    if (!strcmp(mode, "silent")) {
+        struct v4l2_format f = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE};
+        f.fmt.pix.pixelformat = V4L2_PIX_FMT_NV12;
+        f.fmt.pix.width = width;
+        f.fmt.pix.height = height;
+        struct v4l2_requestbuffers rb = {.count = 4, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP};
+        if (control("S_FMT", fd, VIDIOC_S_FMT, &f)) return 1;
+        ok("S_FMT (silent)");
+        if (control("REQBUFS", fd, VIDIOC_REQBUFS, &rb)) return 1;
+        ok("REQBUFS (silent)");
+        for (unsigned i = 0; i < rb.count; i++) {
+            struct v4l2_buffer b = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP, .index = i};
+            if (control("QBUF", fd, VIDIOC_QBUF, &b)) return 1;
+        }
+        ok("QBUF (silent)");
+        int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        if (control("STREAMON", fd, VIDIOC_STREAMON, &type)) return 1;
+        ok("STREAMON (silent)");
+        struct v4l2_buffer b = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP};
+        /* A handler without SA_RESTART: with one, the interrupted DQBUF would simply be restarted */
+        struct sigaction sa = {0};
+        sa.sa_handler = nothing;
+        sigaction(SIGALRM, &sa, NULL);
+        alarm(2);
+        if (ioctl(fd, VIDIOC_DQBUF, &b) < 0 && errno == EINTR)
+            ok("DQBUF waited for a frame that never came (and a signal got in)");
+        else
+            fail("DQBUF waited for a frame that never came", "it returned");
+        alarm(0);
+        if (control("STREAMOFF after the wait", fd, VIDIOC_STREAMOFF, &type)) return 1;
+        ok("STREAMOFF while the app sends nothing: the stream ends");
+        close(fd);
+        return failures != 0;
+    }
+
     int formats = 0;
     for (struct v4l2_fmtdesc d = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE}; ioctl(fd, VIDIOC_ENUM_FMT, &d) == 0; d.index++) {
         if (d.index == 0 && d.pixelformat != V4L2_PIX_FMT_NV12) fail("ENUM_FMT 0 is NV12", (char *)d.description);

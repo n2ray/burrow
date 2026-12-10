@@ -53,6 +53,7 @@ case_run() {
 case_run packed 1280 720
 case_run planes 640 480
 case_run rotated 640 480
+case_run silent 640 480
 
 # A camera plugged in while the session runs: the app announces one more, and the node is there at once.
 case_run usb 640 480 hotplug

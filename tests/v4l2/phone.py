@@ -45,6 +45,10 @@ class Camera:
         os.ftruncate(self.ring, SLOTS * size)
         sock.sendmsg([b"buf %d %d\n" % (self.index, SLOTS * size)],
                      [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", self.ring))])
+        if MODE == "silent":
+            # a camera that sends nothing: the guest's DQBUF has to wait, and be woken by STREAMOFF
+            self.stop.wait()
+            return
         slot = 0
         for n in range(300):
             if self.stop.is_set():
