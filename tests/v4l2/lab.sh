@@ -67,6 +67,9 @@ else
     failures=$((failures + 1))
 fi
 
+# A session that is over: the app clears the guest's /tmp, and the service it started ends
+sh "$tests/exit.sh" || failures=$((failures + 1))
+
 if [ $failures -ne 0 ]; then
     echo "FAILED $failures"
     exit 1
