@@ -97,8 +97,11 @@ costs compare directly, the others give the order of magnitude.
 - The phone's cameras, as `/dev/video0` and up: the V4L2 ioctls of such a
   descriptor are answered by the session's camera service (`/tmp/xdesk-video.sock`),
   a `memfd` of that service's is the descriptor's ring, and the nodes are in
-  `/dev`'s listing and are character devices 81:* to `stat()`. Burrow knows no
-  V4L2: the service does (which cameras, their formats, the frames).
+  `/dev`'s listing and are character devices 81:* to `stat()`. `/dev` is the
+  phone's own, bound in, which no app may read (so a listing of it is the rootfs's
+  own, empty `/dev`, with the nodes added) and which also holds the vendor's
+  `video*` nodes, whose lookup SELinux refuses (`EACCES`, not `ENOENT`). Burrow
+  knows no V4L2: the service does (which cameras, their formats, the frames).
 - The host name: `uname()` gives the guest's `/etc/hostname`, read when Burrow
   starts, as a system sets it at boot (Android's is `localhost`).
 - Go programs (goroutine stacks, async preemption) and programs with their own
