@@ -82,6 +82,14 @@ int video_node(const char* guest) {
     return *p || n >= MAX_CAMERAS ? -1 : (int) n;
 }
 
+/* Whether @guest names the guest's /dev itself, however it is spelled: "/dev", "/dev/", "/dev/." (a directory is
+ * opened and listed by any of them, and bash's globbing hands a pattern's directory over with its slash). */
+int video_dev(const char* guest) {
+    long n = length_of(guest);
+    while (n > 1 && (guest[n - 1] == '/' || (guest[n - 1] == '.' && guest[n - 2] == '/'))) n--;
+    return n == 4 && memcmp(guest, "/dev", 4) == 0;
+}
+
 /* The node of the device descriptor @fd, -1 if it is not one of Burrow's. */
 static int own_fd(long fd) {
     char path[64];
@@ -255,7 +263,7 @@ long video_dirents(long fd, char* buf, long capacity, long size) {
     static uint8_t added[512]; /* by descriptor: this listing of /dev has had the nodes */
     char host[PATH_MAX], guest[PATH_MAX];
     if (fd < 0 || fd >= (long) sizeof added || fd_path(fd, host, sizeof host) <= 0) return size;
-    if (host_to_guest(host, guest, sizeof guest) < 0 || !same(guest, "/dev")) return size;
+    if (host_to_guest(host, guest, sizeof guest) < 0 || !video_dev(guest)) return size;
     if (size > 0) {
         if (((struct dirent64*) buf)->name[0] == '.') added[fd] = 0; /* a new listing */
         return size;
