@@ -31,17 +31,42 @@ int CAPFN(struct sf* out, int robust) { cfg.robust = robust; install_filter(); m
 int old_filter(struct sf*, int), new_filter(struct sf*, int);
 static int robust;
 extern char burrow_gadget[];
+/* The instruction set a filter of trap.c's can be made of: load a word, half or byte of the
+ * data, a constant; compare; jump; mask; return. Anything else is an op this cannot judge, and
+ * the run must not say "equal" because of it. */
 static uint32_t run(const struct sf* f, int len, const struct data* d) {
     uint32_t a = 0;
     const uint32_t* w = (const uint32_t*) d;
+    const uint8_t* b = (const uint8_t*) d;
     for (int pc = 0; pc < len; pc++) {
         const struct sf* s = &f[pc];
+        uint32_t k = s->k;
         switch (s->code) {
-        case 0x20: if (s->k % 4 || s->k >= 64) { puts("bad load"); exit(2); } a = w[s->k / 4]; break;
-        case 0x15: pc += a == s->k ? s->jt : s->jf; break;
-        case 0x35: pc += a >= s->k ? s->jt : s->jf; break;
-        case 0x45: pc += a & s->k ? s->jt : s->jf; break;
-        case 0x06: return s->k;
+        case 0x00: a = k; break;                                 /* BPF_LD | BPF_IMM */
+        case 0x20:                                               /* BPF_LD | BPF_W | BPF_ABS */
+        case 0x28:                                               /* BPF_LD | BPF_H | BPF_ABS */
+        case 0x30: {                                             /* BPF_LD | BPF_B | BPF_ABS */
+            long size = s->code == 0x20 ? 4 : s->code == 0x28 ? 2 : 1;
+            if (k % size || k + size > (long) sizeof *d) { puts("bad load"); exit(2); }
+            a = size == 4 ? w[k / 4] : size == 2 ? (uint32_t) (b[k] | b[k + 1] << 8) : b[k];
+            break;
+        }
+        case 0x15: pc += a == k ? s->jt : s->jf; break;           /* BPF_JMP | BPF_JEQ */
+        case 0x25: pc += a > k ? s->jt : s->jf; break;            /* BPF_JMP | BPF_JGT */
+        case 0x35: pc += a >= k ? s->jt : s->jf; break;           /* BPF_JMP | BPF_JGE */
+        case 0x45: pc += a & k ? s->jt : s->jf; break;            /* BPF_JMP | BPF_JSET */
+        case 0x05: pc += (int32_t) k; break;                      /* BPF_JMP | BPF_JA */
+        case 0x04: a += k; break;                                 /* BPF_ALU | BPF_ADD */
+        case 0x14: a -= k; break;                                 /* BPF_ALU | BPF_SUB */
+        case 0x24: a *= k; break;                                 /* BPF_ALU | BPF_MUL */
+        case 0x34: if (k == 0) { puts("bad load"); exit(2); } a /= k; break; /* BPF_ALU | BPF_DIV */
+        case 0x44: a |= k; break;                                 /* BPF_ALU | BPF_OR */
+        case 0x54: a &= k; break;                                 /* BPF_ALU | BPF_AND */
+        case 0x64: a <<= k & 31; break;                           /* BPF_ALU | BPF_LSH */
+        case 0x74: a >>= k & 31; break;                           /* BPF_ALU | BPF_RSH */
+        case 0x94: if (k == 0) { puts("bad load"); exit(2); } a %= k; break; /* BPF_ALU | BPF_MOD */
+        case 0xa4: a ^= k; break;                                 /* BPF_ALU | BPF_XOR */
+        case 0x06: return k;                                      /* BPF_RET | BPF_K */
         default: printf("bad op %x\n", s->code); exit(2);
         }
     }
@@ -51,20 +76,8 @@ static uint32_t run(const struct sf* f, int len, const struct data* d) {
 static long cases, diff, trap, allow, other;
 static struct sf o[1024], nw[1024];
 static int no, nn;
-/* The one change expected with --robust (without: none): these calls no longer trap. madvise (233) never;
- * mmap (222) unless flags (args[3]) have MAP_SHARED(_VALIDATE) 0x01, MAP_FIXED 0x10 or MAP_FIXED_NOREPLACE 0x100000;
- * mprotect (226) unless prot (args[2]) has PROT_EXEC. */
-static uint32_t expected(const struct data* d, uint32_t x) {
-    if ((x & 0x7fff0000) != 0x30000) return x;
-    if (d->nr == 206 && d->args[4] == 0) return RETALLOW; /* sendto without a destination, both modes */
-    if (!robust) return x;
-    if (d->nr == 233) return RETALLOW;
-    if (d->nr == 222 && !((uint32_t) d->args[3] & 0x100011)) return RETALLOW;
-    if (d->nr == 226 && !((uint32_t) d->args[2] & 4)) return RETALLOW;
-    return x;
-}
 static void check(const struct data* d) {
-    uint32_t x = expected(d, run(o, no, d)), y = run(nw, nn, d);
+    uint32_t x = run(o, no, d), y = run(nw, nn, d);
     cases++;
     if (x != y && diff++ < 10)
         printf("DIFF arch=%x nr=%d ip=%llx a0=%llx a1=%llx a2=%llx: %x vs %x\n", d->arch, d->nr, (unsigned long long) d->ip,
