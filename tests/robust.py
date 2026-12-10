@@ -22,9 +22,13 @@ class Head(ctypes.Structure):
 
 probe = Head()
 probe.next = ctypes.addressof(probe)
+# Android's app policy traps both calls, so the kernel never keeps a guest's list: Burrow answers them
+# from the guest's own table in every mode. A refusal here is a guest without robust mutexes, and
+# programs that read their registration back (Steam's IPC: "futex robust_list not initialized by
+# pthreads") abort -- call it what it is instead of skipping.
 if libc.syscall(SET_ROBUST_LIST, ctypes.byref(probe), ctypes.sizeof(probe)):
-    print("skip set_robust_list refused")
-    sys.exit(0)
+    print("FAIL set_robust_list refused")
+    sys.exit(1)
 got, size = ctypes.c_void_p(), ctypes.c_size_t()
 libc.syscall(100, 0, ctypes.byref(got), ctypes.byref(size))  # get_robust_list: Steam checks its own head
 print(("ok   " if got.value == ctypes.addressof(probe) else "FAIL ") + "get_robust_list returns the registered head")
