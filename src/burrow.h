@@ -75,6 +75,7 @@ enum {
 #define AT_SYMLINK_FOLLOW 0x400
 #define AT_EMPTY_PATH 0x1000
 #define O_RDONLY 0
+#define O_ACCMODE 3 /* the access mode: O_RDONLY, O_WRONLY (1) or O_RDWR (2) */
 #define O_CREAT 0100
 #define O_EXCL 0200
 #define O_DIRECTORY 040000
@@ -231,6 +232,7 @@ long video_ioctl(long fd, uint32_t code, void* arg);
 int video_exists(int node);
 int video_stat(int node, struct kstat* st);
 int video_statx(int node, long mask, struct kstatx* stx);
+long video_dev_open(long flags);           /* a descriptor of /dev to read its listing by, or -errno */
 long video_dirents(long fd, char* buf, long capacity, long size); /* getdents64() of /dev, with the nodes */
 
 /* -- Functions -------------------------------------------------------------------- */

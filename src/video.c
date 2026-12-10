@@ -9,6 +9,11 @@
  * to the app. Burrow makes the device look like one: the node is in /dev's listing, stat() calls it a character
  * device of the video major (81), and an ioctl that is a V4L2 one goes to the service instead of to the kernel.
  *
+ * /dev itself is the phone's own, bound in, and no app may open it for reading - so it cannot be listed: a listing
+ * of it is the rootfs's own /dev, which is empty, and getdents64() adds the nodes - nor look up the vendor's own
+ * video* nodes in it (SELinux refuses them with EACCES, not ENOENT: see trap.c's do_stat()). The guest's /dev
+ * answers alike to open(), stat(), access() and readdir().
+ *
  * A descriptor says which device it is by its memfd's name, "xdesk-video-<node>": that survives dup(), fork()
  * and exec() without a table here to keep in step. mmap() and poll() ask nothing of ours - a memfd maps and is
  * always readable, and VIDIOC_DQBUF is where a program waits for a frame, as it would with a camera.
@@ -223,28 +228,39 @@ int video_statx(int node, long mask, struct kstatx* stx) {
 }
 
 /*
- * getdents64() of /dev: the kernel's own entries, then the nodes. Chrome finds the phone's cameras by reading
- * /dev (media/capture/video/linux), and Android's /dev holds no video*. A listing's first batch always starts
- * with ".", which is how a new listing of /dev - a new opendir(), perhaps on the descriptor of the one just
- * closed - is told apart from a later batch of the same one. @size: the batch the kernel wrote into @buf; the
- * answer is that, more with the nodes, or 0 when this is another directory or the nodes have been added.
+ * A descriptor of the guest's /dev to read its listing by, or -errno. Android's /dev is the guest's, and Android
+ * refuses an app opening it for reading (SELinux): the listing is the rootfs's own /dev - empty, since the session
+ * binds Android's over it - which getdents64() fills with the nodes. Through the rootfs, a name opened by this
+ * descriptor is the guest's /dev/<name>, so stat() and open() of an entry of the listing answer as they do for
+ * /dev/video0 itself.
+ */
+long video_dev_open(long flags) {
+    char host[PATH_MAX];
+    long n = copy(host, sizeof host, cfg.root);
+    if (n < 0 || n + 5 >= (long) sizeof host) return -ENAMETOOLONG;
+    memcpy(host + n, "/dev", 5);
+    return sys(NR_openat, AT_FDCWD, host, flags, 0);
+}
+
+/*
+ * getdents64() of /dev: the nodes, after the kernel's own entries. Chrome finds the phone's cameras by reading
+ * /dev (media/capture/video/linux). A listing's first batch always starts with ".", which is how a new listing of
+ * /dev - a new opendir(), perhaps on the descriptor of the one just closed - is told apart from a later batch of
+ * the same one. @size: the batch the kernel wrote into @buf; the answer is that, more with the nodes, or 0 when
+ * this is another directory or the nodes have been added. Android's /dev cannot be read at all, so a listing of it
+ * is of the rootfs's own (empty) /dev - video_dev_open() - and both are /dev to the guest: the descriptor's host
+ * path says which.
  */
 long video_dirents(long fd, char* buf, long capacity, long size) {
-    static char dev[PATH_MAX];
-    static int known;
     static uint8_t added[512]; /* by descriptor: this listing of /dev has had the nodes */
-    char host[PATH_MAX];
-    if (fd < 0 || fd >= (long) sizeof added || fd_path(fd, host, sizeof host) <= 0) return size > 0 ? size : 0;
-    if (!known) {
-        known = 1;
-        if (host_path(AT_FDCWD, "/dev", 1, dev) < 0) dev[0] = 0;
-    }
-    if (!dev[0] || !same(host, dev)) return size > 0 ? size : 0;
+    char host[PATH_MAX], guest[PATH_MAX];
+    if (fd < 0 || fd >= (long) sizeof added || fd_path(fd, host, sizeof host) <= 0) return size;
+    if (host_to_guest(host, guest, sizeof guest) < 0 || !same(guest, "/dev")) return size;
     if (size > 0) {
         if (((struct dirent64*) buf)->name[0] == '.') added[fd] = 0; /* a new listing */
         return size;
     }
-    if (added[fd]) return 0;
+    if (size < 0 || added[fd]) return size; /* the kernel's own answer, or this listing has had them */
     int count = video_count();
     if (count <= 0) return 0;
     long at = 0;

@@ -565,6 +565,14 @@ static int video_node_of(long dirfd, const char* path) {
     return guest_absolute(dirfd, path, guest) < 0 ? -1 : video_node(guest);
 }
 
+/* Whether the failed lookup @r of @path is one the phone's cameras answer: absent from the guest's /dev, or -
+ * Android's /dev also holds the vendor's own video* nodes, whose getattr SELinux refuses, EACCES and not ENOENT -
+ * present there and refused. Either way the node the guest sees is Burrow's. */
+static int camera_lookup(long r, long dirfd, const char* path) {
+    if (r != -ENOENT && r != -EACCES) return -1;
+    return video_node_of(dirfd, path);
+}
+
 /* stat() and lstat(): a faked hard link shows as its file. The last
  * component is looked at unfollowed first: most are no symlink, and that one
  * call answers both. */
@@ -575,10 +583,8 @@ static long do_stat(long dirfd, const char* path, struct kstat* st, long flags) 
     } else {
         char host[PATH_MAX];
         r = stat_host(dirfd, path, 0, host, st);
-        if (r == -ENOENT) {
-            int camera = video_node_of(dirfd, path);
-            if (camera >= 0 && video_stat(camera, st)) r = 0;
-        }
+        int camera = camera_lookup(r, dirfd, path);
+        if (camera >= 0 && video_stat(camera, st)) r = 0;
         if (r == -EACCES && made_up(host)) r = proc_stat(st);
         if (r == 0 && (st->mode & S_IFMT) == S_IFLNK && !l2s_stat(host, st) && !(flags & AT_SYMLINK_NOFOLLOW))
             r = stat_host(dirfd, path, 1, host, st);
@@ -608,10 +614,8 @@ static long do_statx(long dirfd, const char* path, long flags, long mask, struct
         char host[PATH_MAX];
         long nofollow = (flags & ~AT_EMPTY_PATH) | AT_SYMLINK_NOFOLLOW;
         r = statx_host(dirfd, path, 0, flags, mask | 1 /* STATX_TYPE */, host, stx);
-        if (r == -ENOENT) {
-            int camera = video_node_of(dirfd, path);
-            if (camera >= 0 && video_statx(camera, mask, stx)) r = 0;
-        }
+        int camera = camera_lookup(r, dirfd, path);
+        if (camera >= 0 && video_statx(camera, mask, stx)) r = 0;
         if (r == -EACCES && made_up(host)) r = proc_statx(stx);
         if (r == 0 && (stx->mode & S_IFMT) == S_IFLNK && !l2s_statx(host, nofollow, mask, stx) &&
             !(flags & AT_SYMLINK_NOFOLLOW))
@@ -1330,7 +1334,7 @@ static long do_access(long dirfd, const char* path, long mode, long flags) {
         r = flags ? sys(NR_faccessat2, AT_FDCWD, host, mode, flags) : sys(NR_faccessat, AT_FDCWD, host, mode, 0);
         if (r == -EACCES && !(mode & 3 /* W_OK | X_OK */) && made_up(host)) return 0;
     }
-    if (r == -ENOENT) {
+    if (r == -ENOENT || r == -EACCES) {
         int camera = video_node_of(dirfd, path);
         if (camera >= 0 && video_exists(camera)) return 0;
     }
@@ -1794,6 +1798,11 @@ static long emulate(long nr, const uint64_t* x) {
         if (r >= 0) r = l2s_path_fd(open_as_root(NR_openat, host, flags, flags, (long) x[3]), flags);
         if (r >= 0 && (flags & O_PATH)) note_opened(r, resolved);
         if (r == -EACCES && same(guest, "/proc/net/tcp")) return steam_tcp_open(guest, flags);
+        /* Android refuses an app opening /dev for reading, so a program that lists it (Chrome finds the cameras
+         * there) gets the rootfs's own /dev, which Burrow fills with the nodes (video_dirents); a write or an
+         * O_PATH open of it stays Android's answer. */
+        if (r == -EACCES && same(guest, "/dev") && (flags & O_ACCMODE) == O_RDONLY && !(flags & (O_CREAT | O_PATH)))
+            return video_dev_open(flags);
         return r;
     }
     case NR_openat2: {
