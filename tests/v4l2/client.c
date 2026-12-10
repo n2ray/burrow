@@ -1,7 +1,8 @@
 /*
- * The phone's cameras, seen as a program sees them: /dev/video0 in /dev's listing, a character device 81:0, and
- * the V4L2 calls Chrome makes (QUERYCAP, ENUM_FMT, ENUM_FRAMESIZES, S_FMT, REQBUFS, QUERYBUF, mmap, QBUF,
- * STREAMON, poll, DQBUF) - here inside Burrow, against a fake phone that streams a fixed pattern.
+ * The phone's cameras, seen as a program sees them: /dev/video0 in /dev's listing, a character device 81:0, a name
+ * that stat() and open() answer for through the descriptor of /dev, and the V4L2 calls Chrome makes (QUERYCAP,
+ * ENUM_FMT, ENUM_FRAMESIZES, S_FMT, REQBUFS, QUERYBUF, mmap, QBUF, STREAMON, poll, DQBUF) - here inside Burrow,
+ * against a fake phone that streams a fixed pattern.
  *
  *   a.out packed WIDTH HEIGHT    the app sends frames already in the guest's format: NV12, luma 0x40, chroma 0x80
  *   a.out planes WIDTH HEIGHT    the app's YUV planes, upright: luma 0x20 in the top-left eighth, 0xc0 elsewhere
@@ -91,6 +92,27 @@ int main(int argc, char **argv)
         ok("stat(/dev/video0): character device 81:0");
     else
         fail("stat(/dev/video0): character device 81:0", strerror(errno));
+
+    /* the listing as a directory a program stats and opens through: what `ls -l /dev` and every enumerator that
+     * keeps the descriptor does */
+    int dirfd = open("/dev", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirfd < 0) {
+        fail("/dev opens for reading its listing", strerror(errno));
+    } else {
+        struct stat ds, es;
+        if (fstat(dirfd, &ds) == 0 && S_ISDIR(ds.st_mode)) ok("/dev opens as a directory");
+        else fail("/dev opens as a directory", strerror(errno));
+        if (fstatat(dirfd, "video0", &es, 0) == 0 && S_ISCHR(es.st_mode) && major(es.st_rdev) == 81)
+            ok("fstatat() through /dev's descriptor: video0 is a camera");
+        else fail("fstatat() through /dev's descriptor", strerror(errno));
+        int front = openat(dirfd, "video1", O_RDWR);
+        struct v4l2_capability fc = {0};
+        if (front >= 0 && ioctl(front, VIDIOC_QUERYCAP, &fc) == 0 && !strcmp((char *)fc.card, "Phone front camera"))
+            ok("openat() through /dev's descriptor: video1 is the front camera");
+        else fail("openat() through /dev's descriptor", front < 0 ? strerror(errno) : (char *)fc.card);
+        if (front >= 0) close(front);
+        close(dirfd);
+    }
 
     /* b) the device as V4L2 describes itself */
     int fd = open("/dev/video0", O_RDWR);

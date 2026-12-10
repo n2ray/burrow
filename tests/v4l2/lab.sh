@@ -7,7 +7,8 @@
 # Prints one ok/FAIL line per check - those of client.c, run inside the guest - and exits non-zero if any failed:
 # the nodes in /dev's listing, stat() as a character device, every V4L2 call Chrome makes in mmap mode, frames both
 # ways the app sends them (packed NV12, and its own planes turned), a second streamer refused, a camera plugged in
-# while the session runs, and no node at all without the service.
+# while the session runs, a /dev that refuses both a listing and a lookup as Android's does, and no node at all
+# without the service.
 set -u
 burrow=$1
 rootfs=$2
@@ -21,7 +22,7 @@ failures=0
 cleanup() {
     [ -n "$daemon" ] && kill "$daemon" 2>/dev/null
     [ -n "$phone" ] && kill "$phone" 2>/dev/null
-    rm -rf "$work"
+    rm -rf "$work" 2>/dev/null || sudo rm -rf "$work" 2>/dev/null
 }
 trap cleanup EXIT INT TERM
 
@@ -31,13 +32,14 @@ cc -O2 -Wall -Wextra -Werror -o "$work/xdesk-camera" "$source" || { echo "FAIL b
 cc -O2 -Wall -Wextra -Werror -o "$work/client" "$tests/client.c" || { echo "FAIL build the client"; exit 1; }
 cp "$tests/phone.py" "$work/" || exit 1
 
+dev=/dev
 guest() {
-    "$burrow" -r "$work/guest" -b /dev -b /proc -b /sys -b "$work:/tmp/v4l2" -w /root -- "$@"
+    "$burrow" -r "$work/guest" -b "$dev:/dev" -b /proc -b /sys -b "$work:/tmp/v4l2" -w /root -- "$@"
 }
 
 # One camera streaming to one program: the service, the fake phone, and the client inside Burrow.
-case_run() {
-    mode=$1 width=$2 height=$3 hotplug=${4:-no}
+case_run() {  # case_run MODE WIDTH HEIGHT [HOTPLUG] [DEV]
+    mode=$1 width=$2 height=$3 hotplug=${4:-no} dev=${5:-/dev}
     "$work/xdesk-camera" "$work/guest/tmp" & daemon=$!
     python3 "$work/phone.py" "$work/guest/tmp/xdesk-camera.sock" "$mode" "$hotplug" & phone=$!
     sleep 0.5
@@ -47,7 +49,7 @@ case_run() {
     wait "$daemon" "$phone" 2>/dev/null
     daemon= phone=
     [ $rc -eq 0 ] || failures=$((failures + 1))
-    echo "-- $mode $width x $height: $( [ $rc -eq 0 ] && echo passed || echo FAILED )"
+    echo "-- $mode $width x $height$( [ "$dev" = /dev ] || echo ", with /dev $dev" ): $( [ $rc -eq 0 ] && echo passed || echo FAILED )"
 }
 
 case_run packed 1280 720
@@ -57,6 +59,12 @@ case_run silent 640 480
 
 # A camera plugged in while the session runs: the app announces one more, and the node is there at once.
 case_run usb 640 480 hotplug
+
+# /dev as Android hands it to an app: a directory that answers neither a listing nor the lookup of what is in it
+# (SELinux refuses both), and the phone's cameras are there all the same: Burrow serves the listing and the nodes.
+sudo install -d -m 700 -o root -g root "$work/refused" || exit 1
+case_run packed 640 480 no "$work/refused"
+dev=/dev
 
 # No service: no /dev/video0, as on a phone without a camera.
 out=$(guest /bin/sh -c 'test -e /dev/video0 && echo yes || echo no')
