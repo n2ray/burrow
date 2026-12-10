@@ -2493,7 +2493,12 @@ static void on_trap(struct ksiginfo* info, struct kucontext* uc) {
         x[0] = (uint64_t) wait_masked(info->syscall, x);
         return;
     }
+    /* A path-mutating call may answer another way for the paths path.c remembers; counted before
+     * and after, so that a path another process proves meanwhile is not taken for current. */
+    int mutates = path_mutates(info->syscall);
+    if (mutates) paths_changed();
     x[0] = (uint64_t) emulate(info->syscall, x);
+    if (mutates) paths_changed();
 }
 
 static __attribute__((noinline)) void on_sigsys(int sig, struct ksiginfo* info, struct kucontext* uc) {

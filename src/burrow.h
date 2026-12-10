@@ -326,6 +326,11 @@ int guest_walked(const char* resolved_guest);
 void record_root(void);
 /* The bindings or the root changed: what path.c remembers of guest directories goes. */
 void bindings_changed(void);
+/* A path-mutating call (see path_mutates()): every path remembered may answer another way now. */
+int path_mutates(long nr);
+void paths_changed(void);
+/* BURROW_NO_PATH_CACHE=1 in the environment: the path cache off, for A/B. */
+void path_cache_switch(char** envp);
 /* Whether the guest sees the host path @host (in the root or a binding). */
 int guest_sees(const char* host);
 /* host_path() for a call that creates nothing, in one walk when it can: *@fd
@@ -358,7 +363,7 @@ long managed_exec_private(const uint64_t *args);
 long emulate_execve(long dirfd, const char* path, char* const* argv, char* const* envp, long flags);
 
 /* Statistics (-s): Burrow's own steps, counted past the syscalls. */
-enum { STATS_PROBE = 500, STATS_WALK = 501, STATS_OPEN = 502 };
+enum { STATS_PROBE = 500, STATS_WALK = 501, STATS_OPEN = 502, STATS_CACHE = 503 };
 uint64_t stats_start(void);
 void stats_step(int step, uint64_t start);
 
