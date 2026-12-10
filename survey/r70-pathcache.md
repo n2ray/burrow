@@ -139,7 +139,11 @@ a rootfs and its variants).
 
 ## 5. Builds (per `burrow.lock`, clang 18.1.3 + LLD 18.1.3, VM `burrow`)
 
-See the report for the two sha256 of `60d1599` (built twice from fresh clones).
+`bc18ab0` (this tree), two fresh clones, both built the same:
+
+    082a686a947d84bb932e1fa52b86018e2feedf60d597c4cb3dccdcec3828e1a0
+
+The branch is pushed as `perf/pathcache`.
 
 ## 6. Open questions for the owner
 
