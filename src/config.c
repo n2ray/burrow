@@ -43,13 +43,15 @@ static char* put_number(char* at, char* end, unsigned long value) {
 
 long encode_config(char* to, long size, const char* exe, const char* host_exe, const char* name) {
     char* end = to + size;
-    char* at = put(to, end, "11");
+    char* at = put(to, end, "12");
     at = put_number(at, end, cfg.kgsl_rdev);
     at = put(at, end, cfg.root);
     at = put(at, end, cfg.self);
     at = put_number(at, end, cfg.real_uid);
     at = put_number(at, end, cfg.real_gid);
     for (int i = 0; i < ID_COUNT; i++) at = put_number(at, end, __atomic_load_n(&cfg.ids[i], __ATOMIC_RELAXED));
+    for (int i = 0; i < CAP_SET_COUNT; i++) at = put_number(at, end, __atomic_load_n(&cfg.caps[i], __ATOMIC_RELAXED));
+    at = put_number(at, end, cfg.securebits);
     at = put(at, end, exe);
     at = put(at, end, host_exe);
     at = put(at, end, name);
@@ -106,7 +108,7 @@ static int take_number(const char** s, unsigned long* value) {
 int decode_config(const char* s) {
     char version[8];
     unsigned long v;
-    if (!take(&s, version, sizeof(version)) || !same(version, "11")) return 0;
+    if (!take(&s, version, sizeof(version)) || !same(version, "12")) return 0;
     if (!take_number(&s, &v)) return 0;
     cfg.kgsl_rdev = v;
     if (!take(&s, cfg.root, sizeof(cfg.root)) || !take(&s, cfg.self, sizeof(cfg.self))) return 0;
@@ -118,6 +120,12 @@ int decode_config(const char* s) {
         if (!take_number(&s, &v)) return 0;
         cfg.ids[i] = (uint32_t) v;
     }
+    for (int i = 0; i < CAP_SET_COUNT; i++) {
+        if (!take_number(&s, &v)) return 0;
+        cfg.caps[i] = v;
+    }
+    if (!take_number(&s, &v)) return 0;
+    cfg.securebits = (uint32_t) v;
     if (!take(&s, cfg.exe, sizeof(cfg.exe)) || !take(&s, cfg.host_exe, sizeof(cfg.host_exe)) ||
         !take(&s, cfg.name, sizeof(cfg.name)))
         return 0;

@@ -53,6 +53,7 @@ enum {
     NR_tgkill = 131, NR_sigaltstack = 132, NR_rt_sigaction = 134, NR_rt_sigprocmask = 135, NR_rt_sigreturn = 139,NR_setregid = 143, NR_setgid = 144,
     NR_setreuid = 145, NR_setuid = 146, NR_setresuid = 147, NR_getresuid = 148, NR_setresgid = 149,
     NR_getresgid = 150, NR_uname = 160, NR_setfsuid = 151, NR_setfsgid = 152, NR_getgroups = 158, NR_setgroups = 159, NR_umask = 166, NR_prctl = 167,
+    NR_capget = 90, NR_capset = 91,
     NR_getpid = 172, NR_getuid = 174, NR_geteuid = 175, NR_getgid = 176, NR_getegid = 177, NR_gettid = 178,
     NR_socket = 198, NR_bind = 200, NR_connect = 203, NR_getsockname = 204, NR_getpeername = 205, NR_sendto = 206, NR_recvfrom = 207, NR_getsockopt = 209, NR_sendmsg = 211, NR_recvmsg = 212, NR_munmap = 215, NR_execve = 221, NR_mmap = 222, NR_mprotect = 226,
     NR_kcmp = 272, NR_renameat2 = 276, NR_seccomp = 277, NR_execveat = 281, NR_statx = 291, NR_openat2 = 437,
@@ -113,8 +114,36 @@ enum {
 #define SA_NODEFER 0x40000000
 #define SIG_BLOCK 0
 #define SIG_SETMASK 2
+#define PR_GET_KEEPCAPS 7
 #define PR_SET_KEEPCAPS 8
+#define PR_GET_SECUREBITS 27
+#define PR_SET_SECUREBITS 28
 #define PR_SET_NO_NEW_PRIVS 38
+
+/* The capabilities Burrow's model knows: the numbers are the kernel's, and a set is one
+ * word (CAP_LAST_CAP is 40 on the kernels the app runs on). */
+enum {
+    CAP_CHOWN = 0, CAP_DAC_OVERRIDE = 1, CAP_DAC_READ_SEARCH = 2, CAP_FOWNER = 3, CAP_FSETID = 4,
+    CAP_SETGID = 6, CAP_SETUID = 7, CAP_SETPCAP = 8, CAP_SYS_CHROOT = 18, CAP_SYS_ADMIN = 21,
+    CAP_LAST_CAP = 40,
+};
+#define CAP_ALL ((1ull << (CAP_LAST_CAP + 1)) - 1)
+/* What a fsuid change takes out of the effective set (CAP_FS_MASK). */
+#define CAP_FS_MASK (0x1full | 1ull << 32 /* CAP_MAC_OVERRIDE */)
+
+/* securebits (include/uapi/linux/securebits.h): KEEPCAPS and NO_SETUID_FIXUP are the two
+ * that change what a setuid() does to the capability sets. */
+#define SECBIT_NOROOT 1u
+#define SECBIT_NOROOT_LOCKED 2u
+#define SECBIT_NO_SETUID_FIXUP 4u
+#define SECBIT_NO_SETUID_FIXUP_LOCKED 8u
+#define SECBIT_KEEP_CAPS 16u
+#define SECBIT_KEEP_CAPS_LOCKED 32u
+#define SECBIT_NO_CAP_AMBIENT_RAISE 64u
+#define SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED 128u
+#define SECBITS_BITS (SECBIT_NOROOT | SECBIT_KEEP_CAPS | SECBIT_NO_SETUID_FIXUP | SECBIT_NO_CAP_AMBIENT_RAISE)
+#define SECBITS_LOCKS                                                                                  \
+    (SECBIT_NOROOT_LOCKED | SECBIT_KEEP_CAPS_LOCKED | SECBIT_NO_SETUID_FIXUP_LOCKED | SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED)
 
 struct open_how {
     uint64_t flags, mode, resolve;
@@ -188,6 +217,7 @@ struct bind {
 };
 
 enum { RUID, EUID, SUID, FSUID, RGID, EGID, SGID, FSGID, ID_COUNT };
+enum { CAP_EFFECTIVE, CAP_PERMITTED, CAP_INHERITABLE, CAP_SET_COUNT };
 
 struct config {
     uint64_t kgsl_rdev; /* host device number + 1, or 0 when KGSL is absent */
@@ -204,6 +234,8 @@ struct config {
     int keep_count;
     uint32_t real_uid, real_gid;
     uint32_t ids[ID_COUNT]; /* the guest's, emulated; atomic */
+    uint64_t caps[CAP_SET_COUNT]; /* and its capability sets, atomic */
+    uint32_t securebits;
     uint32_t groups[MAX_GROUPS]; /* its supplementary groups, emulated */
     int group_count;
     char exe[PATH_MAX];      /* the guest program, as a guest path */
