@@ -43,7 +43,7 @@ static char* put_number(char* at, char* end, unsigned long value) {
 
 long encode_config(char* to, long size, const char* exe, const char* host_exe, const char* name) {
     char* end = to + size;
-    char* at = put(to, end, "12");
+    char* at = put(to, end, "13");
     at = put_number(at, end, cfg.kgsl_rdev);
     at = put(at, end, cfg.root);
     at = put(at, end, cfg.self);
@@ -59,6 +59,7 @@ long encode_config(char* to, long size, const char* exe, const char* host_exe, c
     at = put(at, end, cfg.stats);
     at = put(at, end, cfg.ipc);
     at = put(at, end, cfg.x86);
+    at = put_number(at, end, cfg.shm_cap);
     at = put_number(at, end, (unsigned long) (cfg.exec_fd + 1));
     at = put_number(at, end, (unsigned long) (cfg.prog_fd + 1));
     at = put(at, end, cfg.hostname);
@@ -77,11 +78,8 @@ long encode_config(char* to, long size, const char* exe, const char* host_exe, c
         at = put(at, end, cfg.keeps[i].host);
         at = put_number(at, end, (unsigned long) cfg.keeps[i].walked);
     }
-    at = put_number(at, end, (unsigned long)cfg.robust);
-    if (cfg.robust) {
-        at = put_number(at, end, cfg.robust_socket_ino);
-        at = put_number(at, end, cfg.robust_gate_ino);
-    }
+    at = put_number(at, end, cfg.robust_socket_ino);
+    at = put_number(at, end, cfg.robust_gate_ino);
     if (at == 0) return -E2BIG;
     at[-1] = 0;
     return at - 1 - to;
@@ -109,7 +107,7 @@ static int take_number(const char** s, unsigned long* value) {
 int decode_config(const char* s) {
     char version[8];
     unsigned long v;
-    if (!take(&s, version, sizeof(version)) || !same(version, "12")) return 0;
+    if (!take(&s, version, sizeof(version)) || !same(version, "13")) return 0;
     if (!take_number(&s, &v)) return 0;
     cfg.kgsl_rdev = v;
     if (!take(&s, cfg.root, sizeof(cfg.root)) || !take(&s, cfg.self, sizeof(cfg.self))) return 0;
@@ -135,6 +133,8 @@ int decode_config(const char* s) {
     if (!take(&s, cfg.stats, sizeof(cfg.stats)) || !take(&s, cfg.ipc, sizeof(cfg.ipc)) ||
         !take(&s, cfg.x86, sizeof(cfg.x86)) || !take_number(&s, &v))
         return 0;
+    cfg.shm_cap = v;
+    if (!take_number(&s, &v)) return 0;
     cfg.exec_fd = (long) v - 1;
     if (!take_number(&s, &v)) return 0;
     cfg.prog_fd = (long) v - 1;
@@ -167,18 +167,11 @@ int decode_config(const char* s) {
         b->guest_length = length_of(b->guest);
         b->host_length = length_of(b->host);
     }
-    cfg.robust = 0;
-    if (*s) {
-        if (!take_number(&s, &v) || v > 1) return 0;
-        cfg.robust = (int)v;
-        if (cfg.robust) {
-            if (!take_number(&s, &v)) return 0;
-            cfg.robust_socket_ino = v;
-            if (!take_number(&s, &v)) return 0;
-            cfg.robust_gate_ino = v;
-        }
-        if (*s) return 0;
-    }
+    if (!take_number(&s, &v)) return 0;
+    cfg.robust_socket_ino = v;
+    if (!take_number(&s, &v)) return 0;
+    cfg.robust_gate_ino = v;
+    if (*s) return 0;
     cfg.root_length = length_of(cfg.root);
     set_root_alias();
     return 1;

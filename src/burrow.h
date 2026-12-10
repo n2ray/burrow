@@ -47,8 +47,10 @@ enum {
     NR_removexattr = 14, NR_lremovexattr = 15, NR_getcwd = 17, NR_epoll_pwait = 22, NR_fcntl = 25,
     NR_pselect6 = 72, NR_ppoll = 73, NR_rt_sigsuspend = 133, NR_epoll_pwait2 = 441, NR_ioctl = 29, NR_inotify_add_watch = 27,
     NR_mknodat = 33, NR_mkdirat = 34, NR_unlinkat = 35, NR_symlinkat = 36, NR_linkat = 37, NR_renameat = 38,
-    NR_statfs = 43, NR_fstatfs = 44, NR_truncate = 45, NR_faccessat = 48, NR_chdir = 49, NR_chroot = 51, NR_fchmodat = 53, NR_fchownat = 54,
-    NR_fchown = 55, NR_openat = 56, NR_close = 57, NR_getdents64 = 61, NR_lseek = 62, NR_read = 63, NR_write = 64, NR_pread64 = 67,
+    NR_statfs = 43, NR_fstatfs = 44, NR_truncate = 45, NR_ftruncate = 46, NR_fallocate = 47,
+    NR_faccessat = 48, NR_chdir = 49, NR_chroot = 51, NR_fchmodat = 53, NR_fchownat = 54,
+    NR_fchown = 55, NR_openat = 56, NR_close = 57, NR_getdents64 = 61, NR_lseek = 62, NR_read = 63, NR_write = 64,
+    NR_writev = 66, NR_pread64 = 67, NR_pwrite64 = 68, NR_pwritev = 70, NR_sendfile = 71, NR_splice = 76,
     NR_readlinkat = 78, NR_newfstatat = 79, NR_fstat = 80, NR_utimensat = 88, NR_exit_group = 94,
     NR_tgkill = 131, NR_sigaltstack = 132, NR_rt_sigaction = 134, NR_rt_sigprocmask = 135, NR_rt_sigreturn = 139,NR_setregid = 143, NR_setgid = 144,
     NR_setreuid = 145, NR_setuid = 146, NR_setresuid = 147, NR_getresuid = 148, NR_setresgid = 149,
@@ -56,7 +58,8 @@ enum {
     NR_capget = 90, NR_capset = 91,
     NR_getpid = 172, NR_getuid = 174, NR_geteuid = 175, NR_getgid = 176, NR_getegid = 177, NR_gettid = 178,
     NR_socket = 198, NR_bind = 200, NR_connect = 203, NR_getsockname = 204, NR_getpeername = 205, NR_sendto = 206, NR_recvfrom = 207, NR_getsockopt = 209, NR_sendmsg = 211, NR_recvmsg = 212, NR_munmap = 215, NR_execve = 221, NR_mmap = 222, NR_mprotect = 226, NR_accept4 = 242,
-    NR_kcmp = 272, NR_renameat2 = 276, NR_seccomp = 277, NR_execveat = 281, NR_statx = 291, NR_openat2 = 437,
+    NR_kcmp = 272, NR_renameat2 = 276, NR_seccomp = 277, NR_execveat = 281, NR_copy_file_range = 285, NR_pwritev2 = 287,
+    NR_statx = 291, NR_openat2 = 437,
     NR_clone = 220, NR_clone3 = 435, NR_faccessat2 = 439, NR_fchmodat2 = 452, NR_process_vm_readv = 270,
     NR_set_robust_list = 99, NR_get_robust_list = 100, NR_umount2 = 39, NR_mount = 40, NR_unshare = 97, NR_open_tree = 428, NR_move_mount = 429, NR_fsopen = 430,
     NR_fsconfig = 431, NR_fsmount = 432, NR_fspick = 433, NR_mount_setattr = 442,
@@ -67,7 +70,7 @@ enum {
 enum {
     EPERM = 1, ENOENT = 2, ESRCH = 3, EINTR = 4, EIO = 5, E2BIG = 7, ENOEXEC = 8, EBADF = 9, ENOMEM = 12, EACCES = 13,
     EAGAIN = 11, EFAULT = 14, EEXIST = 17, EXDEV = 18, ENODEV = 19, ENOTDIR = 20, EISDIR = 21, EINVAL = 22, ENOTTY = 25,
-    EPIPE = 32, ERANGE = 34, ENAMETOOLONG = 36, ENOSYS = 38,
+    ENOSPC = 28, EPIPE = 32, ERANGE = 34, ENAMETOOLONG = 36, ENOSYS = 38,
     ELOOP = 40, EINPROGRESS = 115,
 };
 
@@ -221,8 +224,9 @@ enum { CAP_EFFECTIVE, CAP_PERMITTED, CAP_INHERITABLE, CAP_SET_COUNT };
 
 struct config {
     uint64_t kgsl_rdev; /* host device number + 1, or 0 when KGSL is absent */
+    /* The mapping pool the supervisor holds for the guests, and its gate page: both 0 when the pool
+     * could not be made, and then no mapping is tracked and nothing is recovered. */
     uint64_t robust_socket_ino, robust_gate_ino;
-    int robust; /* opted-in session under the exit supervisor */
     char root[512]; /* the rootfs, a host path without symlinks */
     long root_length;
     char root_alias[512]; /* the same directory under /data/data (or /data/user/0) */
@@ -245,6 +249,7 @@ struct config {
     char stats[512];         /* the statistics file (-s), a host path; empty if none */
     char ipc[512];           /* SysV IPC's directory, a host path: in the first root, which chroot() keeps */
     char x86[512];           /* the x86 programs' interpreter (-x, FEX), a guest path; empty if none */
+    uint64_t shm_cap;        /* bytes /dev/shm may hold (shm.c), decided once at launch */
     long exec_fd;            /* the program's open file for the interpreter (AT_EXECFD), -1 if none */
     long prog_fd;            /* the guest program's open file, which the loader maps, -1 if none */
     char hostname[65];       /* the guest's /etc/hostname at launch, uname()'s nodename; empty for the kernel's */
@@ -401,6 +406,22 @@ long proc_mounts_open(const char* host, long flags);
 long proc_copy_target(const char* host, char* out);
 long proc_stat(struct kstat* st);
 long proc_statx(struct kstatx* stx);
+
+/* shm.c: /dev/shm, the binding that makes it the session's shared memory: its cap, and the growth of the
+ * files under it that a tmpfs would refuse (statfs() says the cap; a write past it is ENOSPC). */
+int shm_setup(void);                                    /* the binding and the cap, once per process */
+int shm_guest(const char* guest);                       /* whether this guest path is /dev/shm or below */
+void shm_note_open(long fd, int in_shm);                /* open() of a shm file (1), or of any other (0) */
+int shm_statfs(const char* host, void* buf);            /* 1 when @host was in /dev/shm, answered from the cap */
+long shm_write(long nr, const uint64_t* x);             /* the write family, and the file movers */
+long shm_resize(long nr, const uint64_t* x);            /* ftruncate, fallocate */
+long shm_truncate(const char* host, int64_t length);    /* truncate */
+
+/* managed-maps.c: the page every guest of the session and the supervisor share. */
+struct shared_space {
+    uint64_t used, scanned; /* bytes /dev/shm holds, and when they were summed (shm.c) */
+};
+struct shared_space* managed_space(void); /* 0 for a process without the gate page */
 
 /* l2s.c */
 int l2s_stat(const char* host, struct kstat* st);

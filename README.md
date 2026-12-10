@@ -80,6 +80,20 @@ costs compare directly, the others give the order of magnitude.
 - Hard links, where the host refuses them (Android), as symlinks in proot's
   link2symlink format (rootfses written by proot keep working). They behave as
   files: `readlink()` fails and `O_NOFOLLOW` opens them (ostree, Flatpak).
+- Robust futexes: `set_robust_list()` and `get_robust_list()` are answered from the guest's own table
+  (Android's app policy traps both, so the kernel never keeps a guest's list), and a supervisor in
+  Burrow's parent owns the shared mappings the guest made: when a thread dies holding a robust futex,
+  that futex is marked `FUTEX_OWNER_DIED` and its waiters woken, as the kernel does at a thread's exit
+  -- without ptrace. It covers the shared mappings Burrow created; a mutex in a `/dev/shm` file, or in
+  a mapping Burrow did not make, is not recovered.
+- `/dev/shm`: bound from a directory of the real filesystem (Android has no tmpfs for an app), it is
+  given the size Linux gives a tmpfs -- half the RAM, and never more than 4 GiB (`--shm-cap` to
+  change it): `statfs()` reports that, and growth past it is refused with `ENOSPC` the way a full
+  tmpfs refuses it, so that one program cannot fill the phone through shared memory. Weighed there:
+  `write`, `writev`, `pwrite64`, `pwritev`, `pwritev2`, `ftruncate`, `fallocate`, `truncate`,
+  `sendfile`, `splice`, `copy_file_range`. What the directory holds is summed (its files' blocks) at
+  most once a second and whenever a growth would be refused; a write through a descriptor Burrow did
+  not open is counted by that sum, not refused.
 - SysV shared memory, semaphores and message queues, as files in the rootfs's
   `/tmp/.burrow-ipc` (`fakeroot-sysv` works).
 - On Android: the files of `/proc` SELinux refuses to apps, made up
@@ -144,6 +158,7 @@ burrow -r ROOTFS [-b HOST[:GUEST]]... [-B HOST[:GUEST]]... [-k GUEST]... [-w GUE
   the guest's processes; `tools/stats.py STATS_FILE` prints them.
 - `-x X86_INTERPRETER`: run x86 and x86-64 programs with this guest program,
   as binfmt_misc with flags `POC` would (FEX: `-x /usr/bin/FEX`).
+- `--shm-cap BYTES`: what `/dev/shm` (when it is bound) may hold; half the RAM, at most 4 GiB, by default.
 
 Burrow stays the parent of the guest's process tree: when the program exits,
 or Burrow gets `SIGTERM`, it kills what is left and exits with the program's
@@ -169,9 +184,9 @@ as that user anyway.
 - `O_TMPFILE` is refused (`EOPNOTSUPP`) and `openat2()` with resolve flags is
   `ENOSYS`: programs fall back.
 - Chromium's own sandbox does not work (`--no-sandbox`); Electron apps do.
-- Mounts are bindings of the process: read-only mounts and tmpfs sizes are not
-  enforced. `/proc/<pid>/mounts` and `/proc/<pid>/mountinfo` are made from the
-  bindings; a mount a guest makes itself is in neither.
+- Mounts are bindings of the process: read-only mounts are not enforced, and a tmpfs a guest mounts
+  has no size (`/dev/shm`'s binding is the exception, see above). `/proc/<pid>/mounts` and
+  `/proc/<pid>/mountinfo` are made from the bindings; a mount a guest makes itself is in neither.
 
 ## Tests
 

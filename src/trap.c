@@ -31,6 +31,9 @@ static const uint16_t trapped[] = {
     NR_getsockname, NR_getpeername, NR_shmget, NR_shmctl, NR_shmat, NR_shmdt, NR_chroot,
     NR_semget, NR_semctl, NR_semtimedop, NR_semop, NR_msgget, NR_msgctl, NR_msgrcv, NR_msgsnd,
     NR_kcmp,
+    /* /dev/shm: the cap its files may hold (shm.c), which growth through these must not pass. */
+    NR_ftruncate, NR_fallocate, NR_write, NR_writev, NR_pwrite64, NR_pwritev, NR_pwritev2, NR_sendfile, NR_splice,
+    NR_copy_file_range,
     NR_clone3, /* ENOSYS, as under Android: CLONE_CLEAR_SIGHAND would drop our handler */
     117 /* ptrace: a guest tracer must not attach, see emulate() */,
     NR_mount, NR_umount2, NR_unshare, 41 /* pivot_root */,
@@ -39,12 +42,10 @@ static const uint16_t trapped[] = {
     NR_open_tree, NR_move_mount, NR_fsopen, NR_fsconfig, NR_fsmount, NR_fspick, NR_mount_setattr,
 };
 
-/* Trapped only with --robust: their ledger (managed-maps.c) has no reader without it. munmap and mremap
- * cannot be range-filtered. mmap (shared or fixed only) is conditional below. madvise never traps: the ledger
- * only cares that a view exists, and recovery only follows robust lists through views.
- * mprotect traps for PROT_EXEC alone (execmod, do_mprotect()), with or without --robust.
- * set/get_robust_list are here for the ledger too, but they are answered in every mode: Android's app policy
- * traps them anyway, so foreign() below takes them when --robust is off. */
+/* Trapped for the mapping ledger (managed-maps.c) the supervisor recovers robust futexes from: munmap and
+ * mremap cannot be range-filtered. mmap (shared or fixed only) is conditional below. madvise never traps: the
+ * ledger only cares that a view exists, and recovery only follows robust lists through views.
+ * mprotect traps for PROT_EXEC alone (execmod, do_mprotect()). */
 static const uint16_t robust_only[] = {NR_munmap, 216 /* mremap */, NR_set_robust_list, NR_get_robust_list};
 
 struct sock_filter {
@@ -88,14 +89,13 @@ long install_filter(void) {
      * uncacheable, and every syscall would run the whole filter. Stage 2 is for the others. */
     static const uint16_t conditional[] = {NR_ioctl, NR_ppoll, NR_epoll_pwait, NR_epoll_pwait2, NR_pselect6,
                                            NR_lseek, NR_getsockopt, NR_socket, NR_prctl, NR_clone,
-                                           NR_mprotect, NR_sendto, NR_recvfrom, NR_mmap /* last: only with --robust */};
+                                           NR_mprotect, NR_sendto, NR_recvfrom, NR_mmap /* last: shared or fixed only */};
     enum { N_COND = sizeof(conditional) / sizeof(*conditional), N_MAX = N_TRAPPED + N_ROBUST };
     _Static_assert(N_COND + N_MAX < 255, "jt is 8 bit");
     uint16_t trapping[N_MAX];
     unsigned n_trap = N_TRAPPED, n_cond = N_COND;
     memcpy(trapping, trapped, sizeof trapped);
-    if (cfg.robust) memcpy(trapping + n_trap, robust_only, sizeof robust_only), n_trap += N_ROBUST;
-    else n_cond--;
+    memcpy(trapping + n_trap, robust_only, sizeof robust_only), n_trap += N_ROBUST;
     unsigned n_watched = n_cond + n_trap;
     struct sock_filter f[12 + N_COND + 2 * N_MAX + 101];
     int i = 0;
@@ -190,7 +190,7 @@ long install_filter(void) {
     f[i++] = (struct sock_filter){JSET, 0, 1, CLONE_NAMESPACES};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_TRAP | TRAP_DATA};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
-    /* mmap() that is shared or fixed only (--robust): the ledger tracks shared anonymous views and
+    /* mmap() that is shared or fixed only: the ledger tracks shared anonymous views and
      * forgets one a MAP_FIXED mapping replaces. A private, non-fixed mapping lands in free space. */
     f[i++] = (struct sock_filter){JEQ, 0, 4, NR_mmap};
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 40}; /* args[3], low half */
@@ -544,10 +544,9 @@ static void foreign(int sig, struct ksiginfo* info, struct kucontext* uc) {
         case NR_set_robust_list:
         case NR_get_robust_list:
             /* Android's app policy traps both, so the kernel never keeps the guest's list: answer
-             * from the guest's own table, as --robust does. A program that checks its registration
-             * back (Steam's IPC aborts with "futex robust_list not initialized by pthreads") gets
-             * the head it registered, and glibc's robust mutexes have the list glibc set up. The
-             * supervisor's recovery of dead owners' futexes is still --robust's alone. */
+             * from the guest's own table, as Burrow's own trap does (src/robust.c). A program that
+             * checks its registration back (Steam's IPC aborts with "futex robust_list not
+             * initialized by pthreads") gets the head it registered. */
             x[0] = (uint64_t) robust_registration(info->syscall, x);
             break;
         case 202: /* accept: apps must use accept4 (Xwayland does not) */
@@ -645,6 +644,9 @@ static long do_statfs(long nr, const uint64_t* x) {
         if (fd_path((long) x[0], host, PATH_MAX) <= 0) return 0;
     }
     long* type = (long*) x[1]; /* f_type, the first field */
+    /* /dev/shm, which the app binds a directory of its data volume at: it reports the cap Burrow gives it
+     * (shm.c), not the whole phone's storage. */
+    if (host[0] == '/' && shm_statfs(host, (void*) x[1])) return 0;
     if (*type == SYSFS_MAGIC || *type == CGROUP2_MAGIC || host[0] != '/' || !guest_sees(host) ||
         host_to_guest(host, guest, PATH_MAX) < 0 || !starts_with(guest, "/sys/"))
         return 0;
@@ -2047,9 +2049,10 @@ static long emulate(long nr, const uint64_t* x) {
     case NR_set_robust_list: case NR_get_robust_list:
         return robust_registration(nr, x);
     case 117 /* ptrace */:
-        /* TRACEME, ATTACH, SEIZE: refused, as when --robust's supervisor traced every guest. A guest
-         * tracer stops at our SIGSYS, and breakpad's dumper detaches with signal 0: the syscall
-         * is lost, and ATTACH's SIGSTOP, still pending, freezes the process with no tracer. */
+        /* TRACEME, ATTACH, SEIZE: refused, as when the supervisor recovered robust futexes with
+         * ptrace (before n2ray#21). A guest tracer stops at our SIGSYS, and breakpad's dumper
+         * detaches with signal 0: the syscall is lost, and ATTACH's SIGSTOP, still pending,
+         * freezes the process with no tracer. */
         if (x[0] == 0 || x[0] == 16 || x[0] == 0x4206) return -EPERM;
         return sys6(nr, x[0], x[1], x[2], x[3], 0, 0);
     case NR_mmap: case NR_munmap: case 216: case 233: return managed_vm_call(nr,x);
@@ -2068,8 +2071,14 @@ static long emulate(long nr, const uint64_t* x) {
         int camera = video_node(guest);
         if (camera >= 0) return video_open(camera, flags);
         if (!may_inspect(guest)) return -EACCES;
+        /* A file under /dev/shm is marked, so that writes to it are weighed against the cap (shm.c). */
+        int shared = shm_guest(guest);
         r = open_direct(guest, flags, (long) x[3]);
-        if (r != -ELOOP && r != -EINVAL && r != -EACCES) return l2s_path_fd(r, flags);
+        if (r != -ELOOP && r != -EINVAL && r != -EACCES) {
+            r = l2s_path_fd(r, flags);
+            if (r >= 0) shm_note_open(r, shared);
+            return r;
+        }
         int follow = !(flags & O_NOFOLLOW) && (flags & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL);
         char resolved[PATH_MAX];
         r = to_host(guest, follow, host, resolved);
@@ -2079,6 +2088,7 @@ static long emulate(long nr, const uint64_t* x) {
          * shared memory, base/memory/platform_shared_memory_region_posix.cc) then holds O_RDWR where it requires
          * O_RDONLY and dies.  Chrome copes with the refusal (POSIX shm in /dev/shm); see README. */
         if (r >= 0) r = l2s_path_fd(open_as_root(NR_openat, host, flags, flags, (long) x[3]), flags);
+        if (r >= 0) shm_note_open(r, shared);
         if (r >= 0 && (flags & O_PATH)) note_opened(r, resolved);
         /* Android refuses an app opening /dev for reading, so a program that lists it (Chrome finds the cameras
          * there) gets the rootfs's own /dev, which Burrow fills with the nodes (video_dirents); a write or an
@@ -2238,7 +2248,23 @@ static long emulate(long nr, const uint64_t* x) {
         ON_HOST(!(x[3] & AT_SYMLINK_NOFOLLOW), sys(NR_utimensat, AT_FDCWD, host, x[2], x[3]));
     case NR_statfs:
     case NR_fstatfs: return do_statfs(nr, x);
-    case NR_truncate:
+    case NR_write:
+    case NR_writev:
+    case NR_pwrite64:
+    case NR_pwritev:
+    case NR_pwritev2:
+    case NR_sendfile:
+    case NR_splice:
+    case NR_copy_file_range: return shm_write(nr, x);
+    case NR_ftruncate:
+    case NR_fallocate: return shm_resize(nr, x);
+    case NR_truncate: {
+        const char* name = (const char*) x[0];
+        char host[PATH_MAX];
+        if (!name) return -EFAULT;
+        long r = host_path(AT_FDCWD, name, 1, host);
+        return r < 0 ? r : shm_truncate(host, (int64_t) x[1]);
+    }
     case NR_setxattr:
     case NR_lsetxattr:
     case NR_getxattr:

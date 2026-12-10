@@ -1,6 +1,6 @@
-# With --robust, a robust futex in a shared anonymous mapping is recovered when its owner dies
-# (thread exit or SIGKILL): FUTEX_OWNER_DIED set, owner tid cleared. Skipped where the kernel
-# interface is refused (Android without --robust).
+# A robust futex in a shared anonymous mapping is recovered when its owner dies (thread exit or
+# SIGKILL): FUTEX_OWNER_DIED set, owner tid cleared. The supervisor Burrow always runs does it
+# (managed-maps.c), as the kernel does at thread exit on Linux.
 import ctypes
 import mmap
 import os
@@ -23,9 +23,9 @@ class Head(ctypes.Structure):
 probe = Head()
 probe.next = ctypes.addressof(probe)
 # Android's app policy traps both calls, so the kernel never keeps a guest's list: Burrow answers them
-# from the guest's own table in every mode. A refusal here is a guest without robust mutexes, and
-# programs that read their registration back (Steam's IPC: "futex robust_list not initialized by
-# pthreads") abort -- call it what it is instead of skipping.
+# from the guest's own table. A refusal here is a guest without robust mutexes, and programs that read
+# their registration back (Steam's IPC: "futex robust_list not initialized by pthreads") abort -- call it
+# what it is instead of skipping.
 if libc.syscall(SET_ROBUST_LIST, ctypes.byref(probe), ctypes.sizeof(probe)):
     print("FAIL set_robust_list refused")
     sys.exit(1)

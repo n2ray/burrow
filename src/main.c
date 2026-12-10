@@ -85,12 +85,12 @@ static void reaped(long pid, int status) {
     if (pid == main_child) main_status = status;
 }
 
-/* With --robust the supervisor sleeps on the gate page, not in wait4(): a signal
+/* The supervisor sleeps on the gate page, not in wait4(): a signal
  * pokes it, so one that arrives before the futex wait is not lost. */
 static void on_stop(int sig) {
     (void) sig;
     stop_requested = 1;
-    if (cfg.robust) managed_poke();
+    managed_poke();
 }
 
 static void on_child(int sig) {
@@ -156,14 +156,12 @@ static void kill_tree(void) {
 
 static __attribute__((noreturn)) void supervise(long child) {
     main_child = child;
-    if (cfg.robust) {
-        struct ksigaction child_signal = {(uintptr_t) on_child, 0, 0, 0};
-        sys(NR_rt_sigaction, SIGCHLD, &child_signal, 0, 8);
-    }
+    struct ksigaction child_signal = {(uintptr_t) on_child, 0, 0, 0};
+    sys(NR_rt_sigaction, SIGCHLD, &child_signal, 0, 8);
     while (main_status < 0) {
         int status;
-        unsigned seen = cfg.robust ? managed_wakes() : 0;
-        long r = sys(NR_wait4, -1, &status, cfg.robust ? 1 /* WNOHANG */ : 0, 0);
+        unsigned seen = managed_wakes();
+        long r = sys(NR_wait4, -1, &status, 1 /* WNOHANG */, 0);
         if (r > 0) reaped(r, status);
         else if (r == -EINTR && stop_requested) kill_tree();
         else if (r == 0 && stop_requested) stop_requested = 0, kill_tree();
@@ -180,7 +178,6 @@ static __attribute__((noreturn)) void supervise(long child) {
 static void launch(long argc, char** argv, char** envp) {
     const char* root = 0;
     const char* workdir = "/";
-    int robust_requested = 0;
     long i = 1;
     const char* keep[MAX_KEEPS];
     int keep_count = 0;
@@ -191,7 +188,6 @@ static void launch(long argc, char** argv, char** envp) {
             break;
         }
         if (a[0] != '-') break;
-        if (same(a, "--robust")) { robust_requested = 1; continue; }
         if (same(a, "--allow-app-ports")) { cfg.allow_app_ports = 1; continue; }
         if (i + 1 >= argc) die("missing value for ", a);
         if (same(a, "-r")) root = argv[++i];
@@ -216,10 +212,17 @@ static void launch(long argc, char** argv, char** envp) {
             const char* p = argv[++i];
             if (p[0] != '/' || copy(cfg.x86, sizeof(cfg.x86), p) < 0) die("bad x86 interpreter ", p);
         }
+        /* The size /dev/shm may hold, in bytes (shm.c); without it, half the RAM up to 4 GiB. */
+        else if (same(a, "--shm-cap")) {
+            const char* p = argv[++i];
+            unsigned long v = parse_unsigned(&p);
+            if (*p || !v) die("bad shm cap ", argv[i]);
+            cfg.shm_cap = v;
+        }
         else die("unknown option ", a);
     }
     if (root == 0 || i >= argc)
-        die("usage: burrow -r ROOTFS [-b HOST[:GUEST]]... [-k GUEST]... [-w DIR] [-d DNS_PORT] [-s STATS_FILE] [-x X86_INTERPRETER] [--robust] [--allow-app-ports] PROGRAM [ARG]...", 0);
+        die("usage: burrow -r ROOTFS [-b HOST[:GUEST]]... [-k GUEST]... [-w DIR] [-d DNS_PORT] [-s STATS_FILE] [-x X86_INTERPRETER] [--shm-cap BYTES] [--allow-app-ports] PROGRAM [ARG]...", 0);
     cfg.exec_fd = -1;
     cfg.prog_fd = -1;
 
@@ -269,15 +272,15 @@ static void launch(long argc, char** argv, char** envp) {
     struct ksigaction stop = {(uintptr_t) on_stop, 0, 0, 0};
     const int stop_signals[] = {1 /* SIGHUP */, 2 /* SIGINT */, 15 /* SIGTERM */};
     for (int s = 0; s < 3; s++) sys(NR_rt_sigaction, stop_signals[s], &stop, 0, 8);
-    if (robust_requested && managed_pool_init() < 0) {
-        say("robust mapping pool unavailable", "", 0);
-        robust_requested = 0;
-    }
-    cfg.robust = robust_requested;
+    /* The mapping pool: the supervisor's references to what the guests share, so that it can recover a
+     * dead thread's robust futexes. Without it nothing is tracked (managed-maps.c), and the session runs
+     * as it did before; say so instead of failing to start. */
+    if (managed_pool_init() < 0) say("the supervisor's mapping pool is unavailable: robust futexes are not recovered", "", 0);
+    shm_setup(); /* the size /dev/shm may hold: decided once, in the state every guest starts with */
     long child = sys6(NR_clone, SIGCHLD, 0, 0, 0, 0, 0);
     if (child < 0) die("cannot fork", 0);
     if (child > 0) supervise(child);
-    if (robust_requested) managed_pool_guest();
+    managed_pool_guest();
     struct ksigaction dfl = {0, 0, 0, 0};
     for (int s = 0; s < 3; s++) sys(NR_rt_sigaction, stop_signals[s], &dfl, 0, 8);
     /* The app's blocked signals (SIGQUIT, SIGUSR1, SIGPIPE, 32: glibc's SIGCANCEL) are not the guest's. */
