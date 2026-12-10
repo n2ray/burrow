@@ -471,6 +471,68 @@ static long remote_exe(const char* guest, char* out) {
     return length_of(out);
 }
 
+/* The /proc/<pid>/ entries the kernel answers only to a process that may trace the target --
+ * the same uid, or CAP_SYS_PTRACE -- and not just to anyone who can read a directory. */
+static const char* const inspected[] = {"exe", "cwd", "root", "environ", "auxv", "maps", "smaps",
+                                        "mem", "fd", "fdinfo", "ns", "map_files"};
+
+static int inspected_name(const char* name, long len) {
+    for (unsigned i = 0; i < sizeof inspected / sizeof *inspected; i++)
+        if ((long) length_of(inspected[i]) == len && memcmp(name, inspected[i], (size_t) len) == 0) return 1;
+    return 0;
+}
+
+static int peer_ids(long pid, uint32_t* ids);
+
+/* Whether the guest may look at /proc/<pid>/<one of those>.  Burrow resolves them with the ids
+ * it itself runs with, and a guest that setuid()ed has left those behind: an unprivileged guest
+ * then reads the exe of every process on the host, which Linux never lets it do, and a program
+ * that looks around itself (a client composing a report of its machine) sees a machine that is
+ * not its own.  The rule applied here is the kernel's -- the caller's fsuid must be one of the
+ * target's -- against the target's emulated ids if it is a guest process, its real ones if not. */
+static int may_inspect(const char* guest) {
+    if (!starts_with(guest, "/proc/")) return 1;
+    const char* p = guest + 6;
+    long pid = (long) parse_unsigned(&p);
+    if (p == guest + 6 || *p != '/' || id(FSUID) == 0) return 1;
+    p++;
+    long len = 0;
+    while (p[len] && p[len] != '/') len++;
+    if (len == 4 && memcmp(p, "task", 4) == 0) { /* a thread: the same rule, one component deeper */
+        const char* q = p + len;
+        if (*q != '/') return 1;
+        q++;
+        (void) parse_unsigned(&q);
+        if (*q != '/') return 1;
+        p = q + 1;
+        len = 0;
+        while (p[len] && p[len] != '/') len++;
+    }
+    if (!inspected_name(p, len)) return 1;
+    uint32_t mine = id(FSUID), ids[ID_COUNT];
+    if (peer_ids(pid, ids)) /* a guest process: its emulated ids are what the guest sees */
+        return ids[RUID] == mine || ids[EUID] == mine || ids[SUID] == mine || ids[FSUID] == mine;
+    char path[32], buf[512];
+    char* end = format_unsigned(memcpy(path, "/proc/", 6) + 6, (unsigned long) pid);
+    copy(end, 16, "/status");
+    long fd = sys(NR_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return 1; /* gone already: the path's own answer will say so */
+    long n = sys(NR_read, fd, buf, sizeof(buf) - 1, 0);
+    sys(NR_close, fd, 0, 0, 0);
+    if (n <= 0) return 1;
+    buf[n] = 0;
+    const char* u = buf;
+    while (*u && !(u[0] == '\n' && starts_with(u + 1, "Uid:"))) u++;
+    if (!*u) return 1;
+    u += 5; /* "\nUid:" */
+    for (int i = 0; i < 4; i++) { /* real, effective, saved, fs */
+        while (*u == ' ' || *u == '\t') u++;
+        if (*u < '0' || *u > '9') break;
+        if ((uint32_t) parse_unsigned(&u) == mine) return 1;
+    }
+    return 0;
+}
+
 static long do_readlink(long dirfd, const char* path, char* buf, long size) {
     if (size <= 0) return -EINVAL;
     if (empty(path)) return sys(NR_readlinkat, dirfd, path, buf, size);
@@ -478,6 +540,7 @@ static long do_readlink(long dirfd, const char* path, char* buf, long size) {
     if (path == 0) return -EFAULT;
     long r = guest_absolute(dirfd, path, guest);
     if (r < 0) return r;
+    if (!may_inspect(guest)) return -EACCES;
     if (same(guest, "/proc/self/exe") || same(guest, "/proc/thread-self/exe")) {
         r = copy(target, PATH_MAX, cfg.exe);
     } else {
@@ -1754,6 +1817,7 @@ static long emulate(long nr, const uint64_t* x) {
         if (!*path) return -ENOENT;
         long r = guest_absolute(dirfd, path, guest);
         if (r < 0) return r;
+        if (!may_inspect(guest)) return -EACCES;
         r = open_direct(guest, flags, (long) x[3]);
         if (r != -ELOOP && r != -EINVAL && r != -EACCES) return l2s_path_fd(r, flags);
         int follow = !(flags & O_NOFOLLOW) && (flags & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL);
