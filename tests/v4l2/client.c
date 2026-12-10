@@ -95,6 +95,24 @@ int main(int argc, char **argv)
     else
         fail("stat(/dev/video0): character device 81:0", strerror(errno));
 
+    /* The directory as anything but a plain open() reads it: a shell's glob of /dev/video* opens "/dev/" (its
+     * directory with the slash) and asks whether that may be read first, and both are the /dev whose listing Burrow
+     * serves. */
+    if (access("/dev", R_OK) == 0) ok("access(/dev, R_OK): the listing may be read");
+    else fail("access(/dev, R_OK): the listing may be read", strerror(errno));
+    DIR *slash = opendir("/dev/");
+    if (slash) {
+        int nodes = 0;
+        for (struct dirent *e; (e = readdir(slash));) nodes += !strncmp(e->d_name, "video", 5);
+        closedir(slash);
+        if (nodes == 2) ok("opendir(\"/dev/\"): the cameras are there, as a shell's glob of \"/dev/*\" finds them");
+        else {
+            char why[64];
+            snprintf(why, sizeof why, "%d video* entries", nodes);
+            fail("opendir(\"/dev/\")", why);
+        }
+    } else fail("opendir(\"/dev/\")", strerror(errno));
+
     /* the listing as a directory a program stats and opens through: what `ls -l /dev` and every enumerator that
      * keeps the descriptor does */
     int dirfd = open("/dev", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
