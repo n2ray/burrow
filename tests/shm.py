@@ -1,14 +1,16 @@
 # /dev/shm is a directory of the app's data volume, bound there so that the guest's programs share memory
 # (Chromium's, glibc's shm_open()): statfs() of it would report the whole phone, and a program could fill it.
-# Burrow gives it a cap -- half the RAM, at most 4 GiB -- reports that in statfs(), and refuses growth past it
-# with ENOSPC, as a tmpfs at its limit does. Needs a binding and a cap small enough to write out:
+# Burrow gives it a cap -- half the RAM, at most 4 GiB -- reports that in statfs(), and refuses to size a
+# file past it with ENOSPC, as a tmpfs at its limit does. The calls that size shared memory are ftruncate(),
+# fallocate() and truncate(), which is how POSIX shared memory grows (shm_open + ftruncate + mmap); write()
+# into /dev/shm is not weighed, and the check for that says so. Needs a binding and a cap small enough to
+# write out:
 #
 #   burrow -r ROOTFS ... --shm-cap 8388608 -b /tmp/shm:/dev/shm ...
 #   BURROW_TEST_SHM_CAP=8388608 (the same number, for this test)
 import errno
 import os
 import sys
-import time
 
 CAP = int(os.environ.get("BURROW_TEST_SHM_CAP", "0"))
 DIR = "/dev/shm"
@@ -38,45 +40,52 @@ def unlink(name):
         pass
 
 
-for leftover in ("half", "rest", "trunc", "kept"):
+for leftover in ("half", "over", "wide"):
     unlink(leftover)
-time.sleep(1.1)  # the sum is at most a second old
 
 total, free = space()
 check(total == CAP, "statfs(/dev/shm) reports the cap %d, not the volume's size (it says %d)" % (CAP, total))
 check(abs(free - CAP) <= 65536, "an empty /dev/shm has the whole cap free (%d of %d)" % (free, CAP))
 
-half = CAP // 2
-with open(DIR + "/half", "wb") as f:
-    f.write(b"x" * half)
+# A file sized to half the cap: the size it declares is what the cap counts, no page touched yet.
+half = os.open(DIR + "/half", os.O_RDWR | os.O_CREAT, 0o600)
+os.ftruncate(half, CAP // 2)
 total, free = space()
-check(free <= CAP - half + 65536, "half the cap written leaves half free (%d of %d free)" % (free, CAP))
+check(abs(free - (CAP - CAP // 2)) <= 65536, "half the cap sized leaves half free (%d of %d free)" % (free, CAP))
 
-# A program that keeps writing stops at the cap, with ENOSPC.
-written = 0
+# The three calls that size shared memory stop at the cap: ENOSPC, as a full tmpfs answers.
+over = os.open(DIR + "/over", os.O_RDWR | os.O_CREAT, 0o600)
 try:
-    with open(DIR + "/rest", "wb") as f:
-        while True:
-            written += f.write(b"x" * 65536)
-except OSError as e:
-    check(e.errno == errno.ENOSPC, "a write past the cap is ENOSPC (%s)" % errno.errorcode.get(e.errno, e.errno))
-else:
-    check(False, "a program wrote past the cap without ENOSPC")
-check(half + written <= CAP + 65536, "no more than the cap was held (%d of %d bytes)" % (half + written, CAP))
-
-# ftruncate() and fallocate() are weighed the same way.
-fd = os.open(DIR + "/trunc", os.O_RDWR | os.O_CREAT, 0o600)
-try:
-    os.ftruncate(fd, CAP)
-    check(False, "ftruncate to the whole cap was allowed")
+    os.ftruncate(over, CAP)
+    check(False, "ftruncate past the cap was allowed")
 except OSError as e:
     check(e.errno == errno.ENOSPC, "ftruncate past the cap is ENOSPC (%s)" % errno.errorcode.get(e.errno, e.errno))
 try:
-    os.posix_fallocate(fd, 0, CAP)
-    check(False, "fallocate of the whole cap was allowed")
+    os.posix_fallocate(over, 0, CAP)
+    check(False, "fallocate past the cap was allowed")
 except OSError as e:
     check(e.errno == errno.ENOSPC, "fallocate past the cap is ENOSPC (%s)" % errno.errorcode.get(e.errno, e.errno))
-os.close(fd)
+os.close(over)
+try:
+    os.truncate(DIR + "/over", CAP)
+    check(False, "truncate past the cap was allowed")
+except OSError as e:
+    check(e.errno == errno.ENOSPC, "truncate past the cap is ENOSPC (%s)" % errno.errorcode.get(e.errno, e.errno))
+
+# write() is not weighed -- nothing on the write path traps -- so a program that writes its way past the cap
+# does. That is the documented limit: it fills the disk as it could through its home directory.
+wide = os.open(DIR + "/wide", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+written = 0
+while written < CAP + 65536:
+    n = os.write(wide, b"x" * 65536)
+    if not n:
+        break
+    written += n
+os.close(wide)
+check(written == CAP + 65536,
+      "write() is not weighed: %d bytes written past the cap (documented, no trap on the write path)" % written)
+total, free = space()
+check(free == 0, "statfs() says nothing is free once the files are past the cap (%d of %d)" % (free, CAP))
 
 # Nothing outside /dev/shm is capped: the same size there is a sparse file, and it is allowed.
 outside = "/tmp/burrow-shm-check"
@@ -89,13 +98,10 @@ except OSError as e:
 os.unlink(outside)
 
 # What a program deletes is free again.
-unlink("half")
-unlink("rest")
-time.sleep(1.1)
-with open(DIR + "/kept", "wb") as f:
-    f.write(b"x" * 65536)
+os.close(half)
+for name in ("half", "over", "wide"):
+    unlink(name)
 total, free = space()
-check(free >= CAP - 2 * 65536, "deleting the files frees the space again (%d of %d free)" % (free, CAP))
-unlink("kept")
-unlink("trunc")
+check(abs(free - CAP) <= 65536, "deleting the files frees the space again (%d of %d free)" % (free, CAP))
+
 sys.exit(1 if fails else 0)

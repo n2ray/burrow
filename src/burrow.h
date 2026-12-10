@@ -50,7 +50,7 @@ enum {
     NR_statfs = 43, NR_fstatfs = 44, NR_truncate = 45, NR_ftruncate = 46, NR_fallocate = 47,
     NR_faccessat = 48, NR_chdir = 49, NR_chroot = 51, NR_fchmodat = 53, NR_fchownat = 54,
     NR_fchown = 55, NR_openat = 56, NR_close = 57, NR_getdents64 = 61, NR_lseek = 62, NR_read = 63, NR_write = 64,
-    NR_writev = 66, NR_pread64 = 67, NR_pwrite64 = 68, NR_pwritev = 70, NR_sendfile = 71, NR_splice = 76,
+    NR_pread64 = 67,
     NR_readlinkat = 78, NR_newfstatat = 79, NR_fstat = 80, NR_utimensat = 88, NR_exit_group = 94,
     NR_tgkill = 131, NR_sigaltstack = 132, NR_rt_sigaction = 134, NR_rt_sigprocmask = 135, NR_rt_sigreturn = 139,NR_setregid = 143, NR_setgid = 144,
     NR_setreuid = 145, NR_setuid = 146, NR_setresuid = 147, NR_getresuid = 148, NR_setresgid = 149,
@@ -58,7 +58,7 @@ enum {
     NR_capget = 90, NR_capset = 91,
     NR_getpid = 172, NR_getuid = 174, NR_geteuid = 175, NR_getgid = 176, NR_getegid = 177, NR_gettid = 178,
     NR_socket = 198, NR_bind = 200, NR_connect = 203, NR_getsockname = 204, NR_getpeername = 205, NR_sendto = 206, NR_recvfrom = 207, NR_getsockopt = 209, NR_sendmsg = 211, NR_recvmsg = 212, NR_munmap = 215, NR_execve = 221, NR_mmap = 222, NR_mprotect = 226, NR_accept4 = 242,
-    NR_kcmp = 272, NR_renameat2 = 276, NR_seccomp = 277, NR_execveat = 281, NR_copy_file_range = 285, NR_pwritev2 = 287,
+    NR_kcmp = 272, NR_renameat2 = 276, NR_seccomp = 277, NR_execveat = 281,
     NR_statx = 291, NR_openat2 = 437,
     NR_clone = 220, NR_clone3 = 435, NR_faccessat2 = 439, NR_fchmodat2 = 452, NR_process_vm_readv = 270,
     NR_set_robust_list = 99, NR_get_robust_list = 100, NR_umount2 = 39, NR_mount = 40, NR_unshare = 97, NR_open_tree = 428, NR_move_mount = 429, NR_fsopen = 430,
@@ -224,9 +224,10 @@ enum { CAP_EFFECTIVE, CAP_PERMITTED, CAP_INHERITABLE, CAP_SET_COUNT };
 
 struct config {
     uint64_t kgsl_rdev; /* host device number + 1, or 0 when KGSL is absent */
-    /* The mapping pool the supervisor holds for the guests, and its gate page: both 0 when the pool
-     * could not be made, and then no mapping is tracked and nothing is recovered. */
+    /* With --robust: the mapping pool the supervisor holds for the guests, and its gate page. Both 0 when
+     * the pool could not be made, and then no mapping is tracked and nothing is recovered. */
     uint64_t robust_socket_ino, robust_gate_ino;
+    int robust; /* opted-in session under the exit supervisor */
     char root[512]; /* the rootfs, a host path without symlinks */
     long root_length;
     char root_alias[512]; /* the same directory under /data/data (or /data/user/0) */
@@ -408,20 +409,11 @@ long proc_stat(struct kstat* st);
 long proc_statx(struct kstatx* stx);
 
 /* shm.c: /dev/shm, the binding that makes it the session's shared memory: its cap, and the growth of the
- * files under it that a tmpfs would refuse (statfs() says the cap; a write past it is ENOSPC). */
-int shm_setup(void);                                    /* the binding and the cap, once per process */
-int shm_guest(const char* guest);                       /* whether this guest path is /dev/shm or below */
-void shm_note_open(long fd, int in_shm);                /* open() of a shm file (1), or of any other (0) */
-int shm_statfs(const char* host, void* buf);            /* 1 when @host was in /dev/shm, answered from the cap */
-long shm_write(long nr, const uint64_t* x);             /* the write family, and the file movers */
-long shm_resize(long nr, const uint64_t* x);            /* ftruncate, fallocate */
-long shm_truncate(const char* host, int64_t length);    /* truncate */
-
-/* managed-maps.c: the page every guest of the session and the supervisor share. */
-struct shared_space {
-    uint64_t used, scanned; /* bytes /dev/shm holds, and when they were summed (shm.c) */
-};
-struct shared_space* managed_space(void); /* 0 for a process without the gate page */
+ * files under it that a tmpfs would refuse (statfs() says the cap; a call that sizes them past it is ENOSPC). */
+int shm_setup(void);                                 /* the binding and the cap, once per process */
+int shm_statfs(const char* host, void* buf);         /* 1 when @host was in /dev/shm, answered from the cap */
+long shm_resize(long nr, const uint64_t* x);         /* ftruncate, fallocate */
+long shm_truncate(const char* host, int64_t length); /* truncate */
 
 /* l2s.c */
 int l2s_stat(const char* host, struct kstat* st);

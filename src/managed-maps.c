@@ -24,7 +24,7 @@ static int gate_ready;
 static void unpublish(uintptr_t base);
 void managed_page_size(unsigned long size) {
     granule=size;
-    gate_ready=attach_gate();
+    if (cfg.robust) gate_ready=attach_gate();
 }
 
 static int overlaps(uintptr_t a,size_t n,uintptr_t b,size_t k) {
@@ -103,7 +103,6 @@ struct published_view { uint32_t pid, seq; uint64_t image, base, size, inode; };
 struct gate {
     unsigned wake, pad; /* the supervisor sleeps on it */
     uint64_t images;
-    struct shared_space space; /* /dev/shm, summed by the guests that write there (shm.c) */
     struct published_thread threads[PUBLISHED_THREADS];
     struct published_view views[PUBLISHED_VIEWS];
 };
@@ -347,11 +346,13 @@ static long create_view(const uint64_t *a) {
     unsigned slot=allocated;
     if (slot==MAX_VIEWS) return ordinary(NR_mmap,a);
     size_t size=(a[1]+granule-1)&~(granule-1);
-    long fd=transfer_fd(TOKEN_FD,-1); /* the supervisor's own copy, sealed at MAX_LENGTH: it reads the view after us */
+    long fd=cfg.robust ? transfer_fd(TOKEN_FD,-1) : sys(279 /* memfd_create */,"burrow-managed",3,0,0);
     if (fd<0) return ordinary(NR_mmap,a);
     struct kstat st;
     long result=-1;
-    if (sys(NR_fstat,fd,&st,0,0)==0) {
+    if ((cfg.robust || (sys(46 /* ftruncate */,fd,size,0,0)==0 &&
+        sys(NR_fcntl,fd,1033 /* F_ADD_SEALS */,7,0)==0)) &&
+        sys(NR_fstat,fd,&st,0,0)==0) {
         long pin=sys6(NR_mmap,0,size,0,SHARED,fd,0);
         if (pin>=0) {
             result=sys6(NR_mmap,0,size,a[2],SHARED,fd,0);
@@ -359,7 +360,7 @@ static long create_view(const uint64_t *a) {
             else {
                 views[slot]=(struct view){result,pin,size,st.dev,st.ino,++next_generation};
                 __atomic_store_n(&allocated,allocated+1,__ATOMIC_RELEASE);
-                uint32_t pid=gate_ready ? (uint32_t)sys(NR_getpid,0,0,0,0) : 0;
+                uint32_t pid=cfg.robust && gate_ready ? (uint32_t)sys(NR_getpid,0,0,0,0) : 0;
                 if (pid && published!=pid) publish_process(pid);
                 else if (pid) publish_view(pid,&views[slot]), wake_supervisor();
             }
@@ -394,7 +395,7 @@ static long managed_call_locked(long nr,const uint64_t *a) {
 }
 
 long managed_vm_call(long nr,const uint64_t *a) {
-    if (!gate_ready) {
+    if (cfg.robust && !gate_ready) {
         __atomic_store_n(&uncertain,1,__ATOMIC_RELEASE);
         return ordinary(nr,a);
     }
@@ -607,9 +608,6 @@ int managed_supervise(void) {
 }
 
 unsigned managed_wakes(void) { return __atomic_load_n(&gate.wake,__ATOMIC_ACQUIRE); }
-
-/* The counters of the shared page, for a process that has it mapped: /dev/shm's sum (shm.c). */
-struct shared_space* managed_space(void) { return gate_ready ? &gate.space : 0; }
 
 /* Until a guest publishes, a signal arrives (its handler pokes), or the next round. */
 void managed_wait(unsigned seen,int watching) {

@@ -78,8 +78,11 @@ long encode_config(char* to, long size, const char* exe, const char* host_exe, c
         at = put(at, end, cfg.keeps[i].host);
         at = put_number(at, end, (unsigned long) cfg.keeps[i].walked);
     }
-    at = put_number(at, end, cfg.robust_socket_ino);
-    at = put_number(at, end, cfg.robust_gate_ino);
+    at = put_number(at, end, (unsigned long)cfg.robust);
+    if (cfg.robust) {
+        at = put_number(at, end, cfg.robust_socket_ino);
+        at = put_number(at, end, cfg.robust_gate_ino);
+    }
     if (at == 0) return -E2BIG;
     at[-1] = 0;
     return at - 1 - to;
@@ -167,11 +170,18 @@ int decode_config(const char* s) {
         b->guest_length = length_of(b->guest);
         b->host_length = length_of(b->host);
     }
-    if (!take_number(&s, &v)) return 0;
-    cfg.robust_socket_ino = v;
-    if (!take_number(&s, &v)) return 0;
-    cfg.robust_gate_ino = v;
-    if (*s) return 0;
+    cfg.robust = 0;
+    if (*s) {
+        if (!take_number(&s, &v) || v > 1) return 0;
+        cfg.robust = (int)v;
+        if (cfg.robust) {
+            if (!take_number(&s, &v)) return 0;
+            cfg.robust_socket_ino = v;
+            if (!take_number(&s, &v)) return 0;
+            cfg.robust_gate_ino = v;
+        }
+        if (*s) return 0;
+    }
     cfg.root_length = length_of(cfg.root);
     set_root_alias();
     return 1;

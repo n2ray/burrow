@@ -1,6 +1,9 @@
 # A robust futex in a shared anonymous mapping is recovered when its owner dies (thread exit or
-# SIGKILL): FUTEX_OWNER_DIED set, owner tid cleared. The supervisor Burrow always runs does it
-# (managed-maps.c), as the kernel does at thread exit on Linux.
+# SIGKILL): FUTEX_OWNER_DIED set, owner tid cleared. That recovery is the exit supervisor's, which runs
+# only for a session started with --robust (a desktop session does not pay its traps by default): the
+# callers that run Burrow with the switch say so with BURROW_TEST_ROBUST=1, and without it this test
+# runs its two checks that hold in every mode -- set_robust_list/get_robust_list answered from the
+# guest's own table, and a guest tracer refused -- and says the recovery cases did not run.
 import ctypes
 import mmap
 import os
@@ -23,17 +26,15 @@ class Head(ctypes.Structure):
 probe = Head()
 probe.next = ctypes.addressof(probe)
 # Android's app policy traps both calls, so the kernel never keeps a guest's list: Burrow answers them
-# from the guest's own table. A refusal here is a guest without robust mutexes, and programs that read
-# their registration back (Steam's IPC: "futex robust_list not initialized by pthreads") abort -- call it
-# what it is instead of skipping.
+# from the guest's own table in every mode. A refusal here is a guest without robust mutexes, and
+# programs that read their registration back (Steam's IPC: "futex robust_list not initialized by
+# pthreads") abort -- call it what it is instead of skipping.
 if libc.syscall(SET_ROBUST_LIST, ctypes.byref(probe), ctypes.sizeof(probe)):
     print("FAIL set_robust_list refused")
     sys.exit(1)
 got, size = ctypes.c_void_p(), ctypes.c_size_t()
 libc.syscall(100, 0, ctypes.byref(got), ctypes.byref(size))  # get_robust_list: Steam checks its own head
 print(("ok   " if got.value == ctypes.addressof(probe) else "FAIL ") + "get_robust_list returns the registered head")
-m = mmap.mmap(-1, mmap.PAGESIZE)
-base = ctypes.addressof(ctypes.c_char.from_buffer(m))
 fails = int(got.value != ctypes.addressof(probe))
 
 harness.expire(90)  # the test takes 0.7 s; its owners park for 60 s and are killed
@@ -54,6 +55,13 @@ good = r == -1 and e == 1
 print(("ok   " if good else "FAIL ") + "ptrace attach refused (r=%d errno=%d)" % (r, e))
 fails += not good
 heads = []
+
+if not os.environ.get("BURROW_TEST_ROBUST"):
+    print("note robust futex recovery: off (no --robust); the recovery cases were not run")
+    sys.exit(1 if fails else 0)
+
+m = mmap.mmap(-1, mmap.PAGESIZE)
+base = ctypes.addressof(ctypes.c_char.from_buffer(m))
 
 
 def take_lock(slot):
