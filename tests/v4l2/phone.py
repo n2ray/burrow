@@ -4,7 +4,8 @@ phone has, and streams a fixed pattern into the ring while a node is started.
 
     v4l2-phone.py SOCKET [packed|planes|rotated]
 
-packed: frames as the guest wants them ("p"), NV12, luma 0x40 and chroma 0x80 everywhere.
+packed: frames as the guest wants them ("p"), in the format the guest asked for (NV12 or YUYV): luma 0x40 and
+        chroma 0x80 everywhere.
 planes: the camera's own YUV planes ("f"), upright: luma 0x20 over the first eighth of each side, 0xc0 elsewhere.
 rotated: the same, turned 180 degrees (the app says rotation=180 and the guest turns it).
 """
@@ -38,9 +39,13 @@ class Camera:
         self.thread.start()
 
     def stream(self, sock, width, height, fmt):
-        size = (width * height * 3 // 2 + 4095) & ~4095
+        # The frame's size in the format the guest asked for: a camera sends what it was told to, and the service
+        # drops the frames that are not the stream's format.
+        yuyv = fmt.upper().startswith("YUY")
+        size = width * height * 2 if yuyv else width * height * 3 // 2
+        size = (size + 4095) & ~4095
         if self.ring is not None:
-            self.ring.close()
+            os.close(self.ring)
         self.ring = os.memfd_create("fake-phone", 0)
         os.ftruncate(self.ring, SLOTS * size)
         sock.sendmsg([b"buf %d %d\n" % (self.index, SLOTS * size)],
@@ -53,10 +58,10 @@ class Camera:
         for n in range(300):
             if self.stop.is_set():
                 return
-            data = self.frame(width, height)
+            data = self.frame(width, height, fmt)
             os.pwrite(self.ring, data, slot * size)
             if MODE == "packed":
-                line = b"p %d %d %d %d %s\n" % (self.index, slot * size, width, height, b"NV12")
+                line = b"p %d %d %d %d %s\n" % (self.index, slot * size, width, height, fmt.encode())
             else:
                 rotation = 180 if MODE == "rotated" else 0
                 line = b"f %d %d %d %d %d %d %d %d %d %d\n" % (
@@ -73,7 +78,10 @@ class Camera:
             slot = (slot + 1) % SLOTS
             time.sleep(0.02)
 
-    def frame(self, width, height):
+    def frame(self, width, height, fmt):
+        if fmt.upper().startswith("YUY"):
+            # the guest's own packing: two pixels to a four-byte pair, flat luma and chroma
+            return bytes([0x40, 0x80, 0x40, 0x80]) * (width * height // 2)
         if MODE == "packed":
             y = bytes([0x40]) * (width * height)
             uv = bytes([0x80]) * (width * height // 2)
