@@ -533,10 +533,10 @@ static void link_remember(const char* path, long link, const struct kstat* st, c
  * written, and a reader that sees it change ignores what it read. */
 #define PATH_CACHE 512
 struct path_entry {
-    uint32_t seq, length, parent_length, level, generation;
+    uint32_t seq, length, level, generation;
     uint64_t dev, ino;
     int64_t ctime[2];
-    char path[DIR_CACHE_PATH], parent[DIR_CACHE_PATH];
+    char path[DIR_CACHE_PATH];
 };
 static struct path_entry path_cache[PATH_CACHE];
 static uint32_t own_generation = 1; /* an entry never written has 0 */
@@ -618,17 +618,17 @@ static void path_restamp(struct path_entry* e, uint32_t s, uint32_t generation, 
 
 /* The guest path @guest as the cache has it, into @host: 1 if its directory is
  * still the one the walk proved, and (with @follow) its last component was no
- * symlink then. */
+ * symlink then. Its directory is host_of() of it, less the name: derived every
+ * time, so that a root or a binding that changed (chroot(), mount()) answers the
+ * guest path's own way, and it is that directory (its inode, ctime) the entry
+ * speaks of, not a string of the old root's. */
 static int path_cached(const char* guest, int follow, uint32_t generation, char* host) {
     long n = length_of(guest);
     if (n < 3 || n >= DIR_CACHE_PATH) return 0;
     struct path_entry* e = &path_cache[hash_path(guest, n) % PATH_CACHE];
     uint32_t s = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
     if (s & 1) return 0;
-    long pl = e->parent_length;
-    char parent[DIR_CACHE_PATH];
-    int hit = e->length == (uint32_t) n && pl > 1 && pl < (long) sizeof(parent) && memcmp(e->path, guest, n) == 0;
-    if (hit) memcpy(parent, e->parent, pl + 1);
+    int hit = e->length == (uint32_t) n && memcmp(e->path, guest, n) == 0;
     uint64_t dev = e->dev, ino = e->ino;
     int64_t c0 = e->ctime[0], c1 = e->ctime[1];
     int level = (int) e->level;
@@ -637,16 +637,19 @@ static int path_cached(const char* guest, int follow, uint32_t generation, char*
     if (!hit || __atomic_load_n(&e->seq, __ATOMIC_RELAXED) != s) return 0;
     long d = n - 1;
     while (guest[d] != '/') d--;
-    long name = n - d - 1;
-    if (pl + 1 + name >= PATH_MAX) return 0;
-    memcpy(host, parent, pl);
-    host[pl] = '/';
-    memcpy(host + pl + 1, guest + d + 1, name + 1);
+    long h = host_of(guest, n, host);
+    if (h < 0 || h <= d + 1) return 0;
+    long pl = h - (n - d); /* its directory: host_of() joins the guest path's own slash */
+    if (pl <= 1) return 0;
     if (!current) {
         /* A path-mutating call since its walk: the directory it names still answers for this
          * path if it is the one the walk found then. */
         struct kstat st;
-        if (sys(NR_newfstatat, AT_FDCWD, parent, &st, 0) != 0 || st.dev != dev || st.ino != ino) return 0;
+        char kept = host[pl];
+        host[pl] = 0;
+        long r = sys(NR_newfstatat, AT_FDCWD, host, &st, 0);
+        host[pl] = kept;
+        if (r != 0 || st.dev != dev || st.ino != ino) return 0;
         if (st.times[4] != c0 || st.times[5] != c1) level = 0; /* a name in it changed: proven again below */
         path_restamp(e, s, generation, level);
     }
@@ -689,7 +692,6 @@ static void path_remember(const char* guest, int follow, uint32_t generation) {
     uint32_t s = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
     if ((s & 1) || !__atomic_compare_exchange_n(&e->seq, &s, s + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
     e->length = (uint32_t) n;
-    e->parent_length = (uint32_t) pl;
     e->level = (uint32_t) follow;
     e->generation = generation;
     e->dev = dev;
@@ -697,8 +699,6 @@ static void path_remember(const char* guest, int follow, uint32_t generation) {
     e->ctime[0] = ctime[0];
     e->ctime[1] = ctime[1];
     memcpy(e->path, guest, n);
-    memcpy(e->parent, host, pl);
-    e->parent[pl] = 0;
     __atomic_store_n(&e->seq, s + 2, __ATOMIC_RELEASE);
 }
 

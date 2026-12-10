@@ -3,6 +3,10 @@
 # own, as a shell or an editor would -- between the calls that see it. A cache that
 # served a stale answer would show it as the *host's* meaning of a path: a symlink
 # made in the guest (an absolute one) names no such path on the host.
+#
+# stat(), lstat(), access() and the xattr calls are the ones Burrow resolves a path
+# for alone (open() asks for the guest's own name of it too, and is not served by
+# the cache): the checks below are those calls.
 import ctypes
 import errno
 import os
@@ -27,6 +31,21 @@ def error_of(f):
     except OSError as e:
         return e.errno
     return 0
+
+
+def ino(path):
+    """stat()'s inode -- a call the cache answers -- or E<errno>."""
+    try:
+        return os.stat(path).st_ino
+    except OSError as e:
+        return "E" + str(e.errno)
+
+
+def lino(path):
+    try:
+        return os.lstat(path).st_ino
+    except OSError as e:
+        return "E" + str(e.errno)
 
 
 def read(path):
@@ -54,95 +73,110 @@ MS_BIND = 4096
 
 d = os.path.realpath(tempfile.mkdtemp(prefix="burrow-pathcache."))
 os.makedirs(d + "/a/b")
-with open(d + "/a/b/f", "w") as out:
-    out.write("one")
-with open(d + "/a/b/g", "w") as out:
-    out.write("gee")
+for name, text in (("f", "one"), ("g", "gee")):
+    with open("%s/a/b/%s" % (d, name), "w") as out:
+        out.write(text)
 os.makedirs(d + "/other")
-with open(d + "/other/f", "w") as out:
-    out.write("two")
+for name, text in (("f", "two"), ("g", "other-gee")):
+    with open("%s/other/%s" % (d, name), "w") as out:
+        out.write(text)
 
 # Warm: the same path, again and again, as a walk does.
+f_ino, g_ino = ino(d + "/a/b/f"), ino(d + "/a/b/g")
+other_f, other_g = ino(d + "/other/f"), ino(d + "/other/g")
 for i in range(4):
-    ok(read(d + "/a/b/f") == "one", "path read again (%d)" % i)
-    ok(os.stat(d + "/a/b/f").st_size == 3, "path stat'ed again (%d)" % i)
+    ok(ino(d + "/a/b/f") == f_ino, "path stat'ed again (%d)" % i)
+    ok(os.access(d + "/a/b/g", os.R_OK), "path access()ed again (%d)" % i)
 
 # Another process replaces a *directory* on the way with a symlink to another one.
 in_child(lambda: (os.rename(d + "/a/b", d + "/b"), os.symlink(d + "/other", d + "/a/b")))
-ok(read(d + "/a/b/f") == "two", "a directory replaced by a symlink: the new target's file")
-ok(error_of(lambda: os.stat(d + "/a/b/g")) == errno.ENOENT, "...and its name is gone")
-ok(os.path.realpath(d + "/a/b/f") == d + "/other/f", "...readlink/realpath follow it")
+ok(ino(d + "/a/b/f") == other_f, "a directory replaced by a symlink: stat follows it")
+ok(ino(d + "/a/b/g") == other_g, "...for its other names too")
+ok(read(d + "/a/b/f") == "two", "...and the file read is the target's")
+ok(os.listxattr(d + "/a/b/g") == os.listxattr(d + "/other/g"), "...the xattr calls as well")
 in_child(lambda: (os.unlink(d + "/a/b"), os.rename(d + "/b", d + "/a/b")))
+ok(ino(d + "/a/b/g") == g_ino, "the directory is back: its names are its own again")
 
 # Another process replaces a *file* that is a path's last component with a symlink
 # to a guest path: a call that follows it must follow the guest's path, not the
 # host's reading of the same text.
 in_child(lambda: (os.unlink(d + "/a/b/f"), os.symlink(d + "/other/f", d + "/a/b/f")))
-ok(read(d + "/a/b/f") == "two", "a file replaced by a symlink: followed as a guest path")
+ok(ino(d + "/a/b/f") == other_f, "a file replaced by a symlink: stat sees the target")
 ok(stat.S_ISLNK(os.lstat(d + "/a/b/f").st_mode), "...lstat sees the symlink")
-ok(stat.S_ISREG(os.stat(d + "/a/b/f").st_mode), "...stat sees its target")
+ok(read(d + "/a/b/f") == "two", "...and it is followed as a guest path")
 in_child(lambda: (os.unlink(d + "/a/b/f"), open(d + "/a/b/f", "w").write("one")))
+ok(ino(d + "/a/b/f") == f_ino, "...and back to a file of its own")
 
 # A symlink repointed, and one made to dangle and back.
 os.symlink(d + "/a/b/g", d + "/l1")
-ok(read(d + "/l1") == "gee", "symlink read")
+ok(ino(d + "/l1") == g_ino, "symlink stat")
 in_child(lambda: (os.unlink(d + "/l1"), os.symlink(d + "/a/b/f", d + "/l1")))
-ok(read(d + "/l1") == "one", "a symlink repointed by another process")
+ok(ino(d + "/l1") == f_ino, "a symlink repointed by another process")
 in_child(lambda: (os.unlink(d + "/l1"), os.symlink(d + "/nope", d + "/l1")))
-ok(error_of(lambda: os.stat(d + "/l1")) == errno.ENOENT, "a symlink made to dangle")
+ok(ino(d + "/l1") == "E2", "a symlink made to dangle")
 os.unlink(d + "/l1")
 
 # A directory removed and made again under the same name: another inode, another
-# content, and a name inside it that did not exist before.
-in_child(lambda: (os.path.exists(d + "/a/b/g") and os.unlink(d + "/a/b/g"),
-                  os.rename(d + "/a/b", d + "/b"), os.mkdir(d + "/a/b"),
-                  open(d + "/a/b/g", "w").write("new")))
-ok(read(d + "/a/b/g") == "new", "a directory replaced: its names are the new ones")
+# content, and names that were not there before.
+in_child(lambda: (os.unlink(d + "/a/b/g"), os.rename(d + "/a/b", d + "/b"), os.mkdir(d + "/a/b"),
+                  open(d + "/a/b/g", "w").write("brand-new-content")))
+ok(os.stat(d + "/a/b/g").st_size == len("brand-new-content"), "a directory replaced: its name is a new file")
+ok(ino(d + "/a/b/f") == "E2", "...and what was there is gone")
 
 # /proc: the magic links are never the cache's (a path through /proc/<pid>/root or
 # /proc/self/fd/<n> is resolved from the descriptor), also after a rename.
-ok(read("/proc/self/root/etc/hostname") == read("/etc/hostname"), "/proc/self/root names this root")
-fd = os.open(d + "/a/b", os.O_RDONLY | os.O_DIRECTORY)
-ok(read("/proc/self/fd/%d/f" % fd) == "one", "/proc/self/fd/<dir>/<name>")
-in_child(lambda: os.rename(d + "/a/b", d + "/a/c"))
-ok(read("/proc/self/fd/%d/f" % fd) == "one", "...still, after the directory is renamed")
+ok(ino("/proc/self/root/etc/hostname") == ino("/etc/hostname"), "/proc/self/root names this root")
+os.makedirs(d + "/p/q")
+with open(d + "/p/q/x", "w") as out:
+    out.write("x")
+x_ino = ino(d + "/p/q/x")
+fd = os.open(d + "/p/q", os.O_RDONLY | os.O_DIRECTORY)
+ok(ino("/proc/self/fd/%d/x" % fd) == x_ino, "/proc/self/fd/<dir>/<name>")
+in_child(lambda: os.rename(d + "/p/q", d + "/p/r"))
+ok(ino("/proc/self/fd/%d/x" % fd) == x_ino, "...still, after the directory is renamed")
+ok(ino(d + "/p/r/x") == x_ino, "...and by its new name")
 os.close(fd)
-in_child(lambda: os.rename(d + "/a/c", d + "/a/b"))
 
 # chroot: the same guest path names another file in another root, and what was
 # remembered of the first root must not answer in it.
 os.makedirs(d + "/root/etc")
 with open(d + "/root/etc/hostname", "w") as out:
     out.write("in-the-sandbox\n")
-warm = read("/etc/hostname")
-ok(warm == read("/etc/hostname"), "a rootfs path read twice")
+in_the_sandbox = ino(d + "/root/etc/hostname")
+warm = ino("/etc/hostname")
+ok(warm == ino("/etc/hostname"), "a rootfs path stat'ed twice")
 pid = harness.fork()
 if pid == 0:
     try:
         os.chroot(d + "/root")
         os.chdir("/")
-        got = read("/etc/hostname")
-        os._exit(0 if got == "in-the-sandbox\n" else 1)
+        good = ino("/etc/hostname") == in_the_sandbox
+        os._exit(0 if good else 1)
     except Exception as e:
         print("     " + repr(e))
         os._exit(1)
 ok(os.waitpid(pid, 0)[1] == 0, "a path after chroot: the new root's file")
-ok(read("/etc/hostname") == warm, "...and this process still has the old root")
+ok(ino("/etc/hostname") == warm, "...and this process still has the old root")
 
 # A binding: the mounted directory's files are the guest's there, at once, also
 # where something else was looked at before.
-os.makedirs(d + "/mnt")
-with open(d + "/mnt/x", "w") as out:
+os.makedirs(d + "/mp")
+os.makedirs(d + "/pt")
+with open(d + "/mp/x", "w") as out:
     out.write("mount")
-ok(error_of(lambda: os.stat(d + "/a/x")) == errno.ENOENT, "no /a/x before the binding")
-ok(libc.mount(d.encode() + b"/mnt", d.encode() + b"/a", None, MS_BIND, None) == 0, "mount --bind")
-ok(read(d + "/a/x") == "mount", "the bound file, through the binding")
-ok(read(d + "/a/x") == "mount", "...and again")
-ok(read(d + "/a/b/f") == "one", "the directory under it is unchanged")
-in_child(lambda: (os.unlink(d + "/mnt/x"), open(d + "/mnt/x", "w").write("after")))
-ok(read(d + "/a/x") == "after", "a change made in the bound directory is seen")
-ok(libc.umount2(d.encode() + b"/a", 0) == 0, "umount")
-ok(read(d + "/a/b/f") == "one", "the directory is back")
+with open(d + "/pt/y", "w") as out:
+    out.write("placed")
+mp_x, pt_y = ino(d + "/mp/x"), ino(d + "/pt/y")
+for i in range(3):
+    ok(ino(d + "/pt/y") == pt_y, "the directory before the binding (%d)" % i)
+ok(libc.mount(d.encode() + b"/mp", d.encode() + b"/pt", None, MS_BIND, None) == 0, "mount --bind")
+ok(ino(d + "/pt/x") == mp_x, "the bound file, through the binding")
+ok(ino(d + "/pt/x") == mp_x, "...and again")
+ok(ino(d + "/pt/y") == "E2", "...and what the binding covers is gone")
+in_child(lambda: (os.unlink(d + "/mp/x"), open(d + "/mp/x", "w").write("after-after-after")))
+ok(os.stat(d + "/pt/x").st_size == len("after-after-after"), "a change made in the bound directory is seen")
+ok(libc.umount2(d.encode() + b"/pt", 0) == 0, "umount")
+ok(ino(d + "/pt/y") == pt_y, "the directory is back")
 
 # /dev is a binding the kernel resolves: the camera nodes, the null device, again
 # and again (a path there is never the cache's).
