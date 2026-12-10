@@ -7,6 +7,8 @@
  *   a.out packed WIDTH HEIGHT    the app sends frames already in the guest's format: NV12, luma 0x40, chroma 0x80
  *   a.out planes WIDTH HEIGHT    the app's YUV planes, upright: luma 0x20 in the top-left eighth, 0xc0 elsewhere
  *   a.out rotated WIDTH HEIGHT   the same, turned 180 degrees: the mark is in the bottom-right
+ *   a.out live WIDTH HEIGHT      the phone's own camera, nothing to compare against: the frames are looked at for a
+ *                                picture (a luma that varies), as on the phone through ~/cbt/r53/desk.sh
  */
 #include <dirent.h>
 #include <errno.h>
@@ -244,7 +246,25 @@ int main(int argc, char **argv)
         struct v4l2_buffer b = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP};
         if (control("DQBUF", fd, VIDIOC_DQBUF, &b)) break;
         const unsigned char *y = map[b.index];
-        if (strcmp(mode, "packed") == 0) {
+        if (strcmp(mode, "live") == 0) {
+            /* a real camera: the picture is not one value everywhere (a dead camera's, or a black one, is) */
+            unsigned char lo = 255, hi = 0;
+            for (long i = 0; i < (long) width * height; i += 97) {
+                if (y[i] < lo) lo = y[i];
+                if (y[i] > hi) hi = y[i];
+            }
+            if (hi - lo < 8) {
+                char why[96];
+                snprintf(why, sizeof why, "luma %u..%u: one value everywhere", lo, hi);
+                fail("the frame the camera sent", why);
+                break;
+            }
+            if (n == 0) {
+                char what[96];
+                snprintf(what, sizeof what, "a frame of the camera came: %u bytes, luma %u..%u", b.bytesused, lo, hi);
+                ok(what);
+            }
+        } else if (strcmp(mode, "packed") == 0) {
             const unsigned char *uv = y + width * height;
             if (b.bytesused != width * height * 3 / 2 || y[0] != 0x40 || y[width * height - 1] != 0x40 || uv[0] != 0x80) {
                 char why[64];
