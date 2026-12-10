@@ -111,12 +111,15 @@ def main():
         print("no camera service at %s" % SOCK, file=sys.stderr)
         return 1
     cameras = [Camera(0), Camera(1)]
-    sock.sendall(b"cameras 2\n")
-    sock.sendall(b"cam 0 " + SIZES.encode() + b" Phone back camera\n")
-    sock.sendall(b"cam 1 " + SIZES.encode() + b" Phone front camera\n")
+    # The whole inventory in one message, as the app sends it (LinuxCamera.sendInventory(): "cameras N" and its "cam"
+    # lines in one write): a reader that gets the count first and the names later sees a camera with no name and no
+    # sizes for a moment, and the device then answers with neither.
+    sock.sendall(b"cameras 2\ncam 0 " + SIZES.encode() + b" Phone back camera\n"
+                 b"cam 1 " + SIZES.encode() + b" Phone front camera\n")
     if len(sys.argv) > 3 and sys.argv[3] == "hotplug":
         # a USB camera plugged in while the session runs: the inventory again, one camera more
-        threading.Timer(3.0, lambda: sock.sendall(b"cameras 3\ncam 2 " + SIZES.encode() + b" USB camera\n")).start()
+        threading.Timer(3.0, lambda: sock.sendall(
+            b"cameras 3\ncam 2 " + SIZES.encode() + b" USB camera\n")).start()
     buf = b""
     while True:
         data = sock.recv(4096)
