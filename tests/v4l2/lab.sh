@@ -55,6 +55,7 @@ case_run() {  # case_run MODE WIDTH HEIGHT [HOTPLUG] [DEV]
 case_run packed 1280 720
 case_run planes 640 480
 case_run rotated 640 480
+case_run live 640 480   # the mode desk.sh uses on the phone: a picture that varies, from the app's own planes
 case_run silent 640 480
 
 # A camera plugged in while the session runs: the app announces one more, and the node is there at once.
