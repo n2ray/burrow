@@ -786,6 +786,15 @@ static void ids_line(struct text* t, const char** p, int base, uint32_t real) {
     }
 }
 
+/* A capability line of /proc/<pid>/status: its name ("CapEff:"), then the set in sixteen hex
+ * digits, as the kernel prints it. */
+static void cap_line(struct text* t, const char* name, uint64_t set) {
+    static const char digits[] = "0123456789abcdef";
+    for (int i = 0; i < 7 && t->at < t->end; i++) *t->at++ = name[i];
+    if (t->at < t->end) *t->at++ = '\t';
+    for (int i = 15; i >= 0 && t->at < t->end; i--) *t->at++ = digits[(set >> (i * 4)) & 15];
+}
+
 long proc_status_open(const char* host, long flags) {
     if ((flags & 3) != O_RDONLY) return -EACCES;
     long in = sys(NR_openat, AT_FDCWD, host, O_RDONLY | O_CLOEXEC, 0);
@@ -800,6 +809,15 @@ long proc_status_open(const char* host, long flags) {
             int base = *p == 'U' ? RUID : RGID;
             p += 4;
             ids_line(&t, &p, base, base == RUID ? cfg.real_uid : cfg.real_gid);
+            while (*p && *p != '\n') p++;
+        } else if (starts_with(p, "Cap")) {
+            /* CapInh, CapPrm, CapEff, CapBnd, CapAmb: the guest's sets, from the model in
+             * trap.c (a program that reads CapEff to know whether it is root reads its own). */
+            uint64_t set = p[3] == 'I' ? __atomic_load_n(&cfg.caps[CAP_INHERITABLE], __ATOMIC_RELAXED)
+                         : p[3] == 'P' ? __atomic_load_n(&cfg.caps[CAP_PERMITTED], __ATOMIC_RELAXED)
+                         : p[3] == 'E' ? __atomic_load_n(&cfg.caps[CAP_EFFECTIVE], __ATOMIC_RELAXED)
+                         : p[3] == 'B' ? CAP_ALL : 0 /* CapAmb */;
+            cap_line(&t, p, set);
             while (*p && *p != '\n') p++;
         }
         const char* line = p;

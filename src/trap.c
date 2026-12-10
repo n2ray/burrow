@@ -25,6 +25,7 @@ static const uint16_t trapped[] = {
     NR_rt_sigreturn, NR_rt_sigsuspend,
     NR_setregid, NR_setgid, NR_setreuid, NR_setuid, NR_setresuid, NR_getresuid, NR_setresgid, NR_getresgid,
     NR_setfsuid, NR_setfsgid, NR_getgroups, NR_setgroups, NR_uname, NR_getuid, NR_geteuid, NR_getgid, NR_getegid, NR_bind, NR_connect,
+    NR_capget, NR_capset,
     NR_execve, NR_renameat2, NR_execveat, NR_statx, NR_openat2, NR_faccessat2, NR_fchmodat2, NR_sendmsg,
     NR_getsockname, NR_getpeername, NR_shmget, NR_shmctl, NR_shmat, NR_shmdt, NR_chroot,
     NR_semget, NR_semctl, NR_semtimedop, NR_semop, NR_msgget, NR_msgctl, NR_msgrcv, NR_msgsnd,
@@ -136,12 +137,15 @@ long install_filter(void) {
     f[i++] = (struct sock_filter){JEQ, 1, 0, 9 /* NETLINK_AUDIT */};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ERRNO | 93 /* EPROTONOSUPPORT */};
-    /* prctl(PR_SET_KEEPCAPS) succeeds: Android locks the bit (ping keeps
-     * capabilities across setuid()), and the guest's capabilities are fake. */
-    f[i++] = (struct sock_filter){JEQ, 0, 4, NR_prctl};
+    /* prctl()'s capability options are the guest's (see do_prctl()); the rest goes on to the
+     * kernel. PR_SET_KEEPCAPS used to be answered with success and no model behind it. */
+    f[i++] = (struct sock_filter){JEQ, 0, 7, NR_prctl};
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 16}; /* args[0], low half */
-    f[i++] = (struct sock_filter){JEQ, 0, 1, PR_SET_KEEPCAPS};
-    f[i++] = (struct sock_filter){RET, 0, 0, RET_ERRNO | 0};
+    f[i++] = (struct sock_filter){JEQ, 3, 0, PR_SET_KEEPCAPS};
+    f[i++] = (struct sock_filter){JEQ, 2, 0, PR_GET_KEEPCAPS};
+    f[i++] = (struct sock_filter){JEQ, 1, 0, PR_SET_SECUREBITS};
+    f[i++] = (struct sock_filter){JEQ, 0, 1, PR_GET_SECUREBITS};
+    f[i++] = (struct sock_filter){RET, 0, 0, RET_TRAP | TRAP_DATA};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
     /* ioctl(DRM_IOCTL_VERSION): the render node is KGSL, see do_drm_version().
      * The termios2 ioctls (glibc 2.42+): Android's SELinux refuses them, see do_termios2().
@@ -229,10 +233,62 @@ static void fake_owner(uint32_t* uid, uint32_t* gid) {
 
 static int one_of(uint32_t v, int base) { return v == id(base) || v == id(base + 1) || v == id(base + 2); }
 
+/* -- Capabilities -------------------------------------------------------------------- */
+
+/* Linux decides these calls by a capability, not by the effective uid: setpriv
+ * --reuid=1000 --clear-groups keeps CAP_SETGID through the id change (KEEPCAPS, then
+ * capset) and calls setgroups() as uid 1000. The guest's sets are its own, as a kernel's
+ * would be; the bounding set is all of them, and no file has capabilities, so an exec
+ * gives a root the whole set and anyone else none. */
+
+static uint64_t caps(int set) { return __atomic_load_n(&cfg.caps[set], __ATOMIC_RELAXED); }
+static void set_caps(int set, uint64_t value) { __atomic_store_n(&cfg.caps[set], value, __ATOMIC_RELAXED); }
+static int capable(int cap) { return (int) ((caps(CAP_EFFECTIVE) >> cap) & 1); }
+
+/* A namespace of its own, set by unshare() and clone() (see do_unshare()). */
+static int own_namespace;
+
+/* Whether the guest may use @cap: it holds it, or it unshared a namespace, in which it is
+ * root and holds every capability. */
+static int has_cap(int cap) { return capable(cap) || own_namespace; }
+
+/* The privilege check for the ids' calls: setuid() and setresuid() need CAP_SETUID, the
+ * gid ones CAP_SETGID. */
+static int may_set_ids(int base) { return has_cap(base == RUID ? CAP_SETUID : CAP_SETGID); }
+
+/* Root's file access: Linux opens a file whatever its mode with either DAC capability
+ * (inode_permission()); the app's own files, shown as root's (fake_owner()), are the ones a
+ * fake root is lent (open_as_root(), unlock_dir()). */
+static int may_ignore_permissions(void) { return capable(CAP_DAC_OVERRIDE) || capable(CAP_DAC_READ_SEARCH); }
+
+/* cap_emulate_setxuid(): a drop out of root clears the effective set and, without
+ * KEEPCAPS, the permitted one; a return to euid 0 makes the effective set the permitted
+ * one again. */
+static void setuid_caps(uint32_t old_ruid, uint32_t old_euid, uint32_t old_suid) {
+    if (cfg.securebits & SECBIT_NO_SETUID_FIXUP) return;
+    if ((old_ruid == 0 || old_euid == 0 || old_suid == 0) && id(RUID) != 0 && id(EUID) != 0 && id(SUID) != 0) {
+        if (!(cfg.securebits & SECBIT_KEEP_CAPS)) {
+            set_caps(CAP_PERMITTED, 0);
+            set_caps(CAP_EFFECTIVE, 0);
+        }
+    }
+    if (old_euid == 0 && id(EUID) != 0) set_caps(CAP_EFFECTIVE, 0);
+    if (old_euid != 0 && id(EUID) == 0) set_caps(CAP_EFFECTIVE, caps(CAP_PERMITTED));
+}
+
+/* The same for the file-system ids (LSM_SETID_FS): only the caps that are file-system
+ * permissions follow a fsuid change. */
+static void setfsid_caps(uint32_t old, uint32_t now) {
+    if (cfg.securebits & SECBIT_NO_SETUID_FIXUP) return;
+    if (old == 0 && now != 0) set_caps(CAP_EFFECTIVE, caps(CAP_EFFECTIVE) & ~CAP_FS_MASK);
+    if (old != 0 && now == 0) set_caps(CAP_EFFECTIVE, caps(CAP_EFFECTIVE) | (caps(CAP_PERMITTED) & CAP_FS_MASK));
+}
+
 /* setuid() and friends, @base RUID or RGID. -1 leaves an id as it is. */
 static long set_ids(int base, uint32_t r, uint32_t e, uint32_t s, int kind) {
-    int privileged = id(EUID) == 0;
+    int privileged = may_set_ids(base);
     uint32_t none = (uint32_t) -1;
+    uint32_t old_r = id(base), old_e = id(base + 1), old_s = id(base + 2);
     if (kind == 1) { /* setuid */
         if (privileged) {
             set_id(base, r), set_id(base + 1, r), set_id(base + 2, r), set_id(base + 3, r);
@@ -241,6 +297,7 @@ static long set_ids(int base, uint32_t r, uint32_t e, uint32_t s, int kind) {
         } else {
             return -EPERM;
         }
+        if (base == RUID) setuid_caps(old_r, old_e, old_s);
         return 0;
     }
     if (!privileged) {
@@ -248,7 +305,6 @@ static long set_ids(int base, uint32_t r, uint32_t e, uint32_t s, int kind) {
         if (e != none && !one_of(e, base)) return -EPERM;
         if (s != none && !one_of(s, base)) return -EPERM;
     }
-    uint32_t old_r = id(base);
     if (r != none) set_id(base, r);
     if (e != none) set_id(base + 1, e);
     if (kind == 2) { /* setreuid: the saved id follows a new effective one */
@@ -257,6 +313,7 @@ static long set_ids(int base, uint32_t r, uint32_t e, uint32_t s, int kind) {
         set_id(base + 2, s);
     }
     set_id(base + 3, id(base + 1));
+    if (base == RUID) setuid_caps(old_r, old_e, old_s);
     return 0;
 }
 
@@ -269,8 +326,123 @@ static long get_ids(int base, uint32_t* r, uint32_t* e, uint32_t* s) {
 
 static long set_fs_id(int base, uint32_t v) {
     uint32_t old = id(base + 3);
-    if (id(EUID) == 0 || one_of(v, base) || v == old) set_id(base + 3, v);
+    if (may_set_ids(base) || one_of(v, base) || v == old) {
+        set_id(base + 3, v);
+        if (base == RUID) setfsid_caps(old, v);
+    }
     return old;
+}
+
+/* capget() and capset(): the guest's sets, in the kernel's structures (two 32-bit words of
+ * data; version 1 has one). */
+#define CAP_VERSION_1 0x19980330u
+#define CAP_VERSION_2 0x20071026u
+#define CAP_VERSION_3 0x20080522u
+
+struct cap_header {
+    uint32_t version;
+    int pid; /* 0: this thread; a tid; -1: every thread of the process, for capget */
+};
+
+struct cap_data {
+    uint32_t effective, permitted, inheritable;
+};
+
+/* The words of data @h's version stands for, or 0 for a version the kernel does not know
+ * (cap_validate_magic()). */
+static int cap_words(const struct cap_header* h) {
+    if (h->version == CAP_VERSION_1) return 1;
+    if (h->version == CAP_VERSION_2 || h->version == CAP_VERSION_3) return 2;
+    return 0;
+}
+
+/* capget() and capset() name a thread with @h->pid: 0 is the caller's, and libcap-ng sends
+ * the caller's tid (gettid(), not getpid()). Another thread's is a ptrace question, which is
+ * not modelled. */
+static long cap_thread(const struct cap_header* h) {
+    if (h->pid < 0) return -EINVAL;
+    return h->pid == 0 || h->pid == (int) sys(NR_gettid, 0, 0, 0, 0) ? 0 : -EPERM;
+}
+
+static long do_capget(struct cap_header* h, struct cap_data* d) {
+    if (h == 0) return -EFAULT;
+    int words = cap_words(h);
+    if (words == 0) {
+        /* An unknown version: the kernel names version 3 in the header and answers EINVAL —
+         * or 0 when no data was asked for, which is how libcap-ng learns the version it may
+         * use (capget(header, NULL)). */
+        h->version = CAP_VERSION_3;
+        return d == 0 ? 0 : -EINVAL;
+    }
+    if (d == 0) return 0;
+    long r = cap_thread(h);
+    if (r < 0) return r;
+    uint64_t value[CAP_SET_COUNT] = {caps(CAP_EFFECTIVE), caps(CAP_PERMITTED), caps(CAP_INHERITABLE)};
+    for (int w = 0; w < words; w++) {
+        d[w].effective = (uint32_t) (value[CAP_EFFECTIVE] >> (32 * w));
+        d[w].permitted = (uint32_t) (value[CAP_PERMITTED] >> (32 * w));
+        d[w].inheritable = (uint32_t) (value[CAP_INHERITABLE] >> (32 * w));
+    }
+    return 0;
+}
+
+/* cap_capset(): the permitted set only shrinks, the effective one stays within it, and
+ * the inheritable one within the old inheritable or permitted (CAP_SETPCAP lifts that). */
+static long do_capset(const struct cap_header* h, const struct cap_data* d) {
+    if (h == 0) return -EFAULT;
+    int words = cap_words(h);
+    if (words == 0) return -EINVAL;
+    long r = cap_thread(h);
+    if (r < 0) return r;
+    if (d == 0) return -EFAULT;
+    uint64_t set[CAP_SET_COUNT] = {0, 0, 0};
+    for (int w = 0; w < words; w++) {
+        set[CAP_EFFECTIVE] |= (uint64_t) d[w].effective << (32 * w);
+        set[CAP_PERMITTED] |= (uint64_t) d[w].permitted << (32 * w);
+        set[CAP_INHERITABLE] |= (uint64_t) d[w].inheritable << (32 * w);
+    }
+    uint64_t old_permitted = caps(CAP_PERMITTED), old_inheritable = caps(CAP_INHERITABLE);
+    if (!capable(CAP_SETPCAP) && (set[CAP_INHERITABLE] & ~(old_inheritable | old_permitted))) return -EPERM;
+    if (set[CAP_PERMITTED] & ~old_permitted) return -EPERM;
+    if (set[CAP_EFFECTIVE] & ~(set[CAP_PERMITTED] & CAP_ALL)) return -EPERM;
+    for (int i = 0; i < CAP_SET_COUNT; i++) set_caps(i, set[i] & CAP_ALL);
+    return 0;
+}
+
+/* prctl()'s capability options: KEEPCAPS and the securebits, as cap_task_prctl() has them. */
+static long do_prctl(const uint64_t* x) {
+    switch ((int) x[0]) {
+    case PR_GET_KEEPCAPS:
+        return (cfg.securebits & SECBIT_KEEP_CAPS) != 0;
+    case PR_SET_KEEPCAPS:
+        if (x[1] > 1) return -EINVAL;
+        if (cfg.securebits & SECBIT_KEEP_CAPS_LOCKED) return -EPERM;
+        if (x[1]) cfg.securebits |= SECBIT_KEEP_CAPS;
+        else cfg.securebits &= ~SECBIT_KEEP_CAPS;
+        return 0;
+    case PR_GET_SECUREBITS:
+        return cfg.securebits;
+    case PR_SET_SECUREBITS: {
+        uint32_t bits = (uint32_t) x[1];
+        /* A locked bit does not change, a lock does not come off, an unknown bit is no bit,
+         * and all of it needs CAP_SETPCAP (the sendmail bug). */
+        if ((bits & ~(SECBITS_BITS | SECBITS_LOCKS)) || (cfg.securebits & SECBITS_LOCKS & ~bits) ||
+            (((cfg.securebits & SECBITS_LOCKS) >> 1) & (cfg.securebits ^ bits)) || !capable(CAP_SETPCAP))
+            return -EPERM;
+        cfg.securebits = bits;
+        return 0;
+    }
+    }
+    return -ENOSYS;
+}
+
+/* What an exec gives the new image: Linux computes it from the new ids and the bounding
+ * set, since no file Burrow runs has file capabilities (cap_bprm_creds_from_file()). */
+static void exec_caps(void) {
+    int root = id(EUID) == 0 || id(RUID) == 0;
+    set_caps(CAP_PERMITTED, root ? CAP_ALL : 0);
+    set_caps(CAP_EFFECTIVE, id(EUID) == 0 ? CAP_ALL : 0);
+    cfg.securebits &= ~SECBIT_KEEP_CAPS;
 }
 
 /* -- Signals ------------------------------------------------------------------------- */
@@ -1092,7 +1264,8 @@ long emulate_execve(long dirfd, const char* path, char* const* argv, char* const
     while (envp != 0 && envp[envc] != 0) envc++;
 
     long words = head_count + argc + envc + 3;
-    long state_size = 3 * PATH_MAX + MAX_BINDS * 800;
+    /* the paths, the bindings, and the numbers: the ids, the capabilities, the counters */
+    long state_size = 3 * PATH_MAX + MAX_BINDS * 800 + 160;
     long size = words * 8 + state_size;
     char** block = map(size);
     if (block == 0) return -ENOMEM;
@@ -1100,16 +1273,22 @@ long emulate_execve(long dirfd, const char* path, char* const* argv, char* const
     memcpy(state, "BURROW=", 7);
     /* Set-user-ID and set-group-ID programs (sudo, su): every file is the
      * app's, shown as root's to root, so they take root's ids. The old ids
-     * come back if the execve() fails. */
+     * and capabilities come back if the execve() fails. */
     uint32_t old_ids[ID_COUNT];
+    uint64_t old_caps[CAP_SET_COUNT];
+    uint32_t old_securebits = cfg.securebits;
     for (int i = 0; i < ID_COUNT; i++) old_ids[i] = id(i);
+    for (int i = 0; i < CAP_SET_COUNT; i++) old_caps[i] = caps(i);
     if (set_ids_mode & S_ISUID) set_id(EUID, 0), set_id(SUID, 0), set_id(FSUID, 0);
     if (set_ids_mode & S_ISGID) set_id(EGID, 0), set_id(SGID, 0), set_id(FSGID, 0);
+    exec_caps();
     long exec_fd = x86_host[0] ? sys(NR_openat, AT_FDCWD, x86_host, O_RDONLY, 0) : -1;
     cfg.exec_fd = exec_fd;
     r = x86_host[0] && exec_fd < 0 ? exec_fd : encode_config(state + 7, state_size - 7, resolved, host, name);
     cfg.exec_fd = -1;
     for (int i = 0; i < ID_COUNT; i++) set_id(i, old_ids[i]);
+    for (int i = 0; i < CAP_SET_COUNT; i++) set_caps(i, old_caps[i]);
+    cfg.securebits = old_securebits;
     if (r < 0) {
         if (x86_host[0] && exec_fd >= 0) sys(NR_close, exec_fd, 0, 0, 0);
         sys(NR_munmap, block, size, 0, 0);
@@ -1142,7 +1321,7 @@ long emulate_execve(long dirfd, const char* path, char* const* argv, char* const
  * root the directory of @host, if ours, gets u+wx for the call. Its path into
  * @dir, its mode into @mode; 0 when there was nothing to open up. */
 static int unlock_dir(const char* host, char* dir, uint32_t* mode) {
-    if (id(FSUID) != 0) return 0;
+    if (!may_ignore_permissions()) return 0;
     long n = copy(dir, PATH_MAX, host);
     if (n < 0) return 0;
     while (n > 1 && dir[n - 1] == '/') n--; /* mkdir("a/b/") */
@@ -1251,7 +1430,7 @@ static long open_as_root(long nr, const char* host, long flags, long a, long b) 
     int net = r == -EACCES && !(flags & O_PATH) ? netstat_file(host) : -1;
     if (net >= 0) return netstat_open(net, flags);
     if (r == -ENOENT && id_map(host)) return sys(NR_openat, AT_FDCWD, "/dev/null", flags & ~(long) (O_CREAT | O_EXCL), 0);
-    if (r != -EACCES || id(FSUID) != 0 || (flags & O_PATH)) return r;
+    if (r != -EACCES || !may_ignore_permissions() || (flags & O_PATH)) return r;
     struct kstat st;
     if ((flags & O_CREAT) && sys(NR_newfstatat, AT_FDCWD, host, &st, AT_SYMLINK_NOFOLLOW) == -ENOENT) {
         /* A new file in a read-only directory. */
@@ -1316,10 +1495,8 @@ static long do_access(long dirfd, const char* path, long mode, long flags) {
 
 /* unshare(): namespaces pretend, as Android answers apps. A new user or
  * mount namespace lets the process mount and chroot, as its root there could
- * (bwrap's sandboxes); exec() forgets it, the mounts made stay. */
-static int own_namespace;
-
-static int may_mount(void) { return id(EUID) == 0 || own_namespace; }
+ * (bwrap's sandboxes); exec() forgets it, the mounts made stay. The flag
+ * itself is above, with has_cap(), which reads it. */
 
 /* note_path() of the directory @fd, opened by the guest path @guest in a process that mounts. */
 static void note_opened(long fd, const char* guest) {
@@ -1474,7 +1651,7 @@ static long new_filesystem(const char* type, const char* guest, long g) {
 
 static long do_mount(const char* source, const char* target, const char* type, long flags) {
     char host[PATH_MAX], guest[PATH_MAX], from[PATH_MAX], below[PATH_MAX];
-    if (!may_mount()) return -EPERM;
+    if (!has_cap(CAP_SYS_ADMIN)) return -EPERM;
     if (flags & 32 /* MS_REMOUNT */) return 0;
     if (!(flags & 4096 /* MS_BIND */)) {
         if (flags & (1 << 17 | 1 << 18 | 1 << 19 | 1 << 20 /* propagation */ | 8192 /* MS_MOVE */)) return 0;
@@ -1515,7 +1692,7 @@ static long do_mount(const char* source, const char* target, const char* type, l
 /* umount2(): a binding made by mount() goes; anything else pretends. */
 static long do_umount(const char* target) {
     char guest[PATH_MAX];
-    if (!may_mount()) return -EPERM;
+    if (!has_cap(CAP_SYS_ADMIN)) return -EPERM;
     long g = mount_point(target, guest);
     /* The root pivot_root() left behind: bwrap goes back to it by its fd and unmounts ".", which is no path here anymore. */
     if (g == -ENOENT) return 0;
@@ -1546,7 +1723,7 @@ static long do_mprotect(const uint64_t* x) {
  * old one are followed by their host paths (path.c). */
 static long do_chroot(const char* path) {
     char host[PATH_MAX], absolute[PATH_MAX], guest[PATH_MAX], root[sizeof(cfg.root)];
-    if (!may_mount()) return -EPERM;
+    if (!has_cap(CAP_SYS_CHROOT)) return -EPERM;
     if (path == 0) return -EFAULT;
     if (path[0] == 0) return -ENOENT;
     long r = guest_absolute(AT_FDCWD, path, absolute);
@@ -1594,7 +1771,7 @@ static long do_chroot(const char* path) {
  * pivots into /newroot with the old root stacked out of sight). */
 static long do_pivot_root(const char* new_root, const char* put_old) {
     char to[PATH_MAX], old[PATH_MAX], below[PATH_MAX], root[sizeof(cfg.root)];
-    if (!may_mount()) return -EPERM;
+    if (!has_cap(CAP_SYS_ADMIN)) return -EPERM;
     long n = mount_point(new_root, to);
     if (n < 0) return n;
     long o = mount_point(put_old, old);
@@ -1905,7 +2082,7 @@ static long emulate(long nr, const uint64_t* x) {
         /* Android refuses an app any mode change on its own pseudo-terminals. Root's chmod there (sshd's
          * pty_setowner, 0620 for the tty group) succeeds, as chown does everywhere: sshd takes the
          * failure as fatal and closes every interactive login. */
-        if ((r == -EACCES || r == -EPERM) && id(EUID) == 0 && starts_with(host, "/dev/pts/")) return 0;
+        if ((r == -EACCES || r == -EPERM) && capable(CAP_FOWNER) && starts_with(host, "/dev/pts/")) return 0;
         return r;
     }
     case NR_fchownat: return do_chown(dirfd, path, (long) x[4]);
@@ -1990,6 +2167,9 @@ static long emulate(long nr, const uint64_t* x) {
     case NR_setresgid: return set_ids(RGID, (uint32_t) x[0], (uint32_t) x[1], (uint32_t) x[2], 3);
     case NR_setfsuid: return set_fs_id(RUID, (uint32_t) x[0]);
     case NR_setfsgid: return set_fs_id(RGID, (uint32_t) x[0]);
+    case NR_capget: return do_capget((struct cap_header*) x[0], (struct cap_data*) x[1]);
+    case NR_capset: return do_capset((const struct cap_header*) x[0], (const struct cap_data*) x[1]);
+    case NR_prctl: return do_prctl(x);
     case NR_getgroups: {
         long size = (long) (int) x[0];
         if (size == 0) return cfg.group_count;
@@ -2000,7 +2180,7 @@ static long emulate(long nr, const uint64_t* x) {
     }
     case NR_setgroups: {
         long size = (long) x[0];
-        if (id(EUID) != 0) return -EPERM;
+        if (!has_cap(CAP_SETGID)) return -EPERM;
         /* shortcut: more groups than MAX_GROUPS fail; raise it if a program needs them. */
         if (size < 0 || size > MAX_GROUPS) return -EINVAL;
         if (size > 0 && x[1] == 0) return -EFAULT;
