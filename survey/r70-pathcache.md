@@ -139,11 +139,14 @@ a rootfs and its variants).
 
 ## 5. Builds (per `burrow.lock`, clang 18.1.3 + LLD 18.1.3, VM `burrow`)
 
-`bc18ab0` (this tree), two fresh clones, both built the same:
+`bd48872` (the tree of this branch; the last commits touch `survey/` only), two fresh
+clones, both built the same:
 
-    082a686a947d84bb932e1fa52b86018e2feedf60d597c4cb3dccdcec3828e1a0
+    fb71547d02283fee0aba1336b0a37d21946512f525c98ae85684cde923e93c3e
 
 The branch is pushed as `perf/pathcache`.
+
+`check.sh` on this tree: android/linux/robust, 445 ok, fail=0 each.
 
 ## 6. Open questions for the owner
 
