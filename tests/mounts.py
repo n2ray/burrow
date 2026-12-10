@@ -176,18 +176,28 @@ libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
 ok(libc.mprotect(page, os.sysconf("SC_PAGE_SIZE"), 0x01000007) == 0, "mprotect of an executable stack")
 
 # The guest's mounts: / first, each binding at its guest path, and the host's mounts below a binding
-# (/dev/pts, /sys/fs/cgroup) - never one of the phone's own. A vendor session binds Android's
-# /system, /system_ext, /product, /vendor and /apex for Qualcomm's driver: the bindings are the
-# guest's, at their top-level paths. What the phone then mounts inside them - the overlay
-# directories, the apex modules, the firmware partitions - is the phone's own layering, not the
-# guest's filesystems, and must not be listed.
+# (/dev/pts, /sys/fs/cgroup) - never one of the phone's own. A binding stands where Burrow was told to
+# put it: one path component, on the phone's partition (a vendor session binds /system, /system_ext,
+# /product, /vendor, /apex and /linkerconfig for Qualcomm's driver) or on the guest's own storage - the
+# partition its rootfs is on, where /home/xdesk, /tmp and the session's directories come from. What the
+# phone mounts deeper came from a binding's source tree instead: the overlay directories, the apex
+# modules, the firmware partitions, the vfat it mounts under /dev. Its partitions and layering are the
+# phone's, not the guest's filesystems, and must not be listed.
 info = [line.split() for line in open("/proc/self/mountinfo")]
 points = [fields[4] for fields in info]
 ids = {fields[0] for fields in info}
+
+
+def phone_partition(fields):
+    """A mount of one of the phone's partitions or of its layering."""
+    dash = fields.index("-")
+    return fields[dash + 1] == "overlay" or (fields[dash + 2].startswith("/dev/block/") and fields[2] != info[0][2])
+
+
 ok(points[0] == "/" and info[0][3] == "/", "mountinfo: / first, whole")
 ok("/proc" in points and "/dev" in points
-   and not any(p.startswith(("/system/", "/system_ext/", "/product/", "/vendor/", "/apex/")) for p in points),
-   "mountinfo: the bindings, nothing the phone mounts inside them")
+   and not any(phone_partition(f) for f in info[1:] if f[4].count("/") > 1),
+   "mountinfo: the bindings, no partition of the phone below one")
 # Under /dev: the host's own filesystems (pts, shm, mqueue, a bind of the session's), never
 # Android's - its binder, USB gadgets and cgroup controllers are filesystems of Android's.
 dev = {fields[fields.index("-") + 1] for fields in info if fields[4].startswith("/dev/")}
