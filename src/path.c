@@ -673,7 +673,7 @@ static void path_remember(const char* guest, int follow, uint32_t generation) {
     char host[PATH_MAX];
     long h = host_of(guest, n, host);
     if (h < 0) return;
-    long pl = h - (n - d - 1);
+    long pl = h - (n - d); /* its directory: host_of() joins the guest path's own slash */
     if (pl <= 1 || pl >= DIR_CACHE_PATH) return;
     uint64_t dev, ino;
     int64_t ctime[2];
@@ -1198,18 +1198,21 @@ long host_fd(long dirfd, const char* path, int follow, char* host, long* fd) {
     if (r < 0) return r;
     if (no_openat2) {
         char via[PATH_MAX];
-        path_cache_ready();
-        uint32_t generation = generation_now();
-        if (path_cached(guest, follow, generation, host)) {
-            stats_step(STATS_CACHE, start);
-            return 0;
+        uint32_t generation = 0;
+        if (!no_path_cache) {
+            path_cache_ready();
+            generation = generation_now();
+            if (path_cached(guest, follow, generation, host)) {
+                stats_step(STATS_CACHE, start);
+                return 0;
+            }
         }
         /* A symlink on the way (link2symlink's, Wine's c:): @host becomes its target, or stays the
          * guest path's own when that is too long. Such a path is not remembered: only one proven
          * whole is. */
         int linked = via_link(guest, via) && direct(via) && host_of(via, length_of(via), host) >= 0;
         r = no_symlinks_path(host, follow);
-        if (r == 0 && !linked) path_remember(guest, follow, generation);
+        if (r == 0 && !linked && !no_path_cache) path_remember(guest, follow, generation);
         if (r != -ELOOP) {
             stats_step(STATS_PROBE, start);
             return r;
