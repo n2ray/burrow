@@ -190,7 +190,9 @@ void netstat_add(long fd, const void* remote, uint32_t rport) {
     *at++ = ' ';
     at = format_unsigned(at, (unsigned long) rport);
     *at++ = ' ';
-    at = format_unsigned(at, rport == 0 ? 0x0A : 0x01); /* TCP_LISTEN / TCP_ESTABLISHED */
+    /* TCP_LISTEN for a socket with no peer, TCP_ESTABLISHED for a connection; a connect() that is
+     * still in progress is recorded too (trap.c), as the connection it is starting. */
+    at = format_unsigned(at, rport == 0 ? 0x0A : 0x01);
     *at++ = ' ';
     /* The socket's inode, as the kernel's /proc/net lists it: what ss matches to a process. */
     char link[32] = "/proc/self/fd/";

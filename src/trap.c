@@ -25,6 +25,7 @@ static const uint16_t trapped[] = {
     NR_rt_sigreturn, NR_rt_sigsuspend,
     NR_setregid, NR_setgid, NR_setreuid, NR_setuid, NR_setresuid, NR_getresuid, NR_setresgid, NR_getresgid,
     NR_setfsuid, NR_setfsgid, NR_getgroups, NR_setgroups, NR_uname, NR_getuid, NR_geteuid, NR_getgid, NR_getegid, NR_bind, NR_connect,
+    NR_accept4,
     NR_capget, NR_capset,
     NR_execve, NR_renameat2, NR_execveat, NR_statx, NR_openat2, NR_faccessat2, NR_fchmodat2, NR_sendmsg,
     NR_getsockname, NR_getpeername, NR_shmget, NR_shmctl, NR_shmat, NR_shmdt, NR_chroot,
@@ -528,6 +529,10 @@ static long wait_masked(long nr, const uint64_t* x) {
     return sys6(nr, (long) a[0], (long) a[1], (long) a[2], (long) a[3], (long) a[4], (long) a[5]);
 }
 
+/* Records the inet socket behind @fd for /proc/net (netstat.c); defined below the foreign-trap
+ * handler, which records an accept() hand-written by a guest (Xwayland) too. */
+static void record_socket(long fd, const char* addr, long length, int connecting);
+
 /* A SIGSYS that is not ours: the guest's own filters (Firefox's sandbox),
  * Android's, or a kill(). */
 static void foreign(int sig, struct ksiginfo* info, struct kucontext* uc) {
@@ -547,6 +552,8 @@ static void foreign(int sig, struct ksiginfo* info, struct kucontext* uc) {
             break;
         case 202: /* accept: apps must use accept4 (Xwayland does not) */
             x[0] = (uint64_t) sys(242 /* accept4 */, x[0], x[1], x[2], 0);
+            if ((long) x[0] >= 0 && x[1] != 0 && x[2] != 0)
+                record_socket((long) x[0], (const char*) x[1], (long) *(const int*) x[2], 1);
             break;
         case 39:  /* umount2 */
         case 40:  /* mount */
@@ -2242,7 +2249,18 @@ static long emulate(long nr, const uint64_t* x) {
         if (nr == NR_connect && !cfg.allow_app_ports && app_loopback_port((const char*) x[1], (long) x[2]))
             return -ECONNREFUSED;
         long r = netlink_bind((long) x[0], do_socket_path(nr, (long) x[0], (const char*) x[1], (long) x[2]));
-        if (r >= 0) record_socket((long) x[0], (const char*) x[1], (long) x[2], nr == NR_connect);
+        /* A non-blocking connect answers EINPROGRESS: it is not finished, but it is a connection all
+         * the same, with its local port and its peer's. Recording only the finished ones left every
+         * asynchronous client out of /proc/net/tcp, and with them the peer lsof -i is asked about. */
+        if (r >= 0 || (nr == NR_connect && r == -EINPROGRESS))
+            record_socket((long) x[0], (const char*) x[1], (long) x[2], nr == NR_connect);
+        return r;
+    }
+    case NR_accept4: {
+        /* The other end of a connection: the kernel lists both, so every reader of the table (ss -t,
+         * lsof -i, a program asking who connected to it) finds the accepted socket and its peer. */
+        long r = waiting(nr, (long) x[0], (long) x[1], (long) x[2], (long) x[3], 0, 0);
+        if (r >= 0 && x[1] != 0 && x[2] != 0) record_socket(r, (const char*) x[1], (long) *(const int*) x[2], 1);
         return r;
     }
     case NR_sendmsg: {
