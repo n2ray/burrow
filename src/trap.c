@@ -41,7 +41,9 @@ static const uint16_t trapped[] = {
 /* Trapped only with --robust: their ledger (managed-maps.c) has no reader without it. munmap and mremap
  * cannot be range-filtered. mmap (shared or fixed only) is conditional below. madvise never traps: the ledger
  * only cares that a view exists, and recovery only follows robust lists through views.
- * mprotect traps for PROT_EXEC alone (execmod, do_mprotect()), with or without --robust. */
+ * mprotect traps for PROT_EXEC alone (execmod, do_mprotect()), with or without --robust.
+ * set/get_robust_list are here for the ledger too, but they are answered in every mode: Android's app policy
+ * traps them anyway, so foreign() below takes them when --robust is off. */
 static const uint16_t robust_only[] = {NR_munmap, 216 /* mremap */, NR_set_robust_list, NR_get_robust_list};
 
 struct sock_filter {
@@ -536,7 +538,12 @@ static void foreign(int sig, struct ksiginfo* info, struct kucontext* uc) {
         switch (info->syscall) {
         case NR_set_robust_list:
         case NR_get_robust_list:
-            x[0] = cfg.robust ? (uint64_t)robust_registration(info->syscall, x) : (uint64_t)-ENOSYS;
+            /* Android's app policy traps both, so the kernel never keeps the guest's list: answer
+             * from the guest's own table, as --robust does. A program that checks its registration
+             * back (Steam's IPC aborts with "futex robust_list not initialized by pthreads") gets
+             * the head it registered, and glibc's robust mutexes have the list glibc set up. The
+             * supervisor's recovery of dead owners' futexes is still --robust's alone. */
+            x[0] = (uint64_t) robust_registration(info->syscall, x);
             break;
         case 202: /* accept: apps must use accept4 (Xwayland does not) */
             x[0] = (uint64_t) sys(242 /* accept4 */, x[0], x[1], x[2], 0);
@@ -2019,8 +2026,7 @@ static long emulate(long nr, const uint64_t* x) {
     const char* path = (const char*) x[1];
     switch (nr) {
     case NR_set_robust_list: case NR_get_robust_list:
-        if (cfg.robust) return robust_registration(nr, x);
-        return sys6(nr, x[0], x[1], x[2], 0, 0, 0);
+        return robust_registration(nr, x);
     case 117 /* ptrace */:
         /* TRACEME, ATTACH, SEIZE: refused, as when --robust's supervisor traced every guest. A guest
          * tracer stops at our SIGSYS, and breakpad's dumper detaches with signal 0: the syscall

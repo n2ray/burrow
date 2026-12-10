@@ -1,7 +1,8 @@
 /* A guest's registered robust-list addresses live in its own address space.
- * fork copies the table, exec clears it. In a process with shared views they
- * are also published to the supervisor (managed-maps.c), which recovers them
- * after the thread is gone. */
+ * fork copies the table, exec clears it. Every mode answers set_robust_list/get_robust_list from it
+ * (Android's app policy traps both calls, so the kernel never keeps a guest's list); in a process
+ * with shared views the registrations are also published to the supervisor (managed-maps.c), which
+ * recovers them after the thread is gone -- that part is --robust's alone. */
 #include "burrow.h"
 
 struct list_head {
