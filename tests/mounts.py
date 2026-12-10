@@ -7,6 +7,8 @@ import shutil
 import sys
 import tempfile
 
+from lib import harness
+
 fails = 0
 
 
@@ -14,6 +16,9 @@ def ok(cond, what):
     global fails
     print(("ok   " if cond else "FAIL ") + what)
     fails += not cond
+
+
+harness.expire(60)  # the test takes 0.1 s; a mount or bwrap that never returns must not hold the suite
 
 
 libc = ctypes.CDLL(None, use_errno=True)
@@ -27,7 +32,7 @@ def mount(source, target, fstype=None, flags=MS_BIND):
 
 def in_child(f):
     """f() in a forked child; whether it returned true."""
-    pid = os.fork()
+    pid = harness.fork()
     if pid == 0:
         try:
             good = f()
@@ -87,7 +92,7 @@ ok(in_child(unmount), "umount2 drops the binding")
 def child_sees():
     if mount(d + "/src", d + "/empty") != 0:
         return False
-    pid = os.fork()
+    pid = harness.fork()
     if pid == 0:
         os.execv("/bin/sh", ["sh", "-c", "test \"$(cat %s/empty/sub/file)\" = bound" % d])
     return os.waitpid(pid, 0)[1] == 0
@@ -170,13 +175,33 @@ page = next(int(line.split("-")[0], 16) for line in open("/proc/self/maps") if l
 libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
 ok(libc.mprotect(page, os.sysconf("SC_PAGE_SIZE"), 0x01000007) == 0, "mprotect of an executable stack")
 
-# The guest's mounts: / first, the bindings at their guest paths, nothing of Android's own.
+# The guest's mounts: / first, each binding at its guest path, and the host's mounts below a binding
+# (/dev/pts, /sys/fs/cgroup) - never one of the phone's own. A binding stands where Burrow was told to
+# put it: one path component, on the phone's partition (a vendor session binds /system, /system_ext,
+# /product, /vendor, /apex and /linkerconfig for Qualcomm's driver) or on the guest's own storage - the
+# partition its rootfs is on, where /home/xdesk, /tmp and the session's directories come from. What the
+# phone mounts deeper came from a binding's source tree instead: the overlay directories, the apex
+# modules, the firmware partitions, the vfat it mounts under /dev. Its partitions and layering are the
+# phone's, not the guest's filesystems, and must not be listed.
 info = [line.split() for line in open("/proc/self/mountinfo")]
 points = [fields[4] for fields in info]
 ids = {fields[0] for fields in info}
+
+
+def phone_partition(fields):
+    """A mount of one of the phone's partitions or of its layering."""
+    dash = fields.index("-")
+    return fields[dash + 1] == "overlay" or (fields[dash + 2].startswith("/dev/block/") and fields[2] != info[0][2])
+
+
 ok(points[0] == "/" and info[0][3] == "/", "mountinfo: / first, whole")
-ok("/proc" in points and "/dev" in points and not any(p.startswith(("/apex", "/system", "/vendor")) for p in points),
-   "mountinfo: the bindings, no Android partitions")
+ok("/proc" in points and "/dev" in points
+   and not any(phone_partition(f) for f in info[1:] if f[4].count("/") > 1),
+   "mountinfo: the bindings, no partition of the phone below one")
+# Under /dev: the host's own filesystems (pts, shm, mqueue, a bind of the session's), never
+# Android's - its binder, USB gadgets and cgroup controllers are filesystems of Android's.
+dev = {fields[fields.index("-") + 1] for fields in info if fields[4].startswith("/dev/")}
+ok(not dev & {"binder", "functionfs", "cgroup"}, "mountinfo: under /dev, no Android filesystem")
 ok(all(fields[1] in ids for fields in info[1:]), "mountinfo: every parent listed")
 mounts = [line.split()[1] for line in open("/proc/mounts")]
 ok(mounts == points, "mounts lists the same")

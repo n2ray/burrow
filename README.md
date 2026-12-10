@@ -83,7 +83,14 @@ costs compare directly, the others give the order of magnitude.
 - SysV shared memory, semaphores and message queues, as files in the rootfs's
   `/tmp/.burrow-ipc` (`fakeroot-sysv` works).
 - On Android: the files of `/proc` SELinux refuses to apps, made up
-  (`/proc/version`, `/proc/stat`, `/proc/uptime`...); the guest's nameserver
+  (`/proc/version`, `/proc/stat`, `/proc/uptime`...); `/proc/self/fd/N` is
+  left to the kernel, which reopens a pipe or a file but refuses a memfd
+  (SELinux): a `dup()` would keep the target's access mode, and a caller that
+  reopens a writable memfd read-only - Chromium's shared memory, which needs a
+  descriptor that really is `O_RDONLY` - dies of the mismatch.  Chrome falls
+  back to POSIX shm; Firefox's own probe of memfd support is refused with it,
+  and its content processes then need `MOZ_SHM_NO_SEALS` (mozilla bug
+  2065373); the guest's nameserver
   127.0.0.53 sent to a DNS proxy of the app (`-d`); `DRM_IOCTL_VERSION` on the
   KGSL device; netlink route sockets (`bind()` and `RTM_GETLINK`, which Android
   refuses: `ip`, `getifaddrs()`).

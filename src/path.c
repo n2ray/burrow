@@ -951,8 +951,11 @@ void record_root(void) {
 
 /* The guest path, in this process's root, of the root of process @pid (or of
  * its nearest ancestor that called chroot()) into @out; 0 if none is known or
- * this root does not hold it. shortcut: bindings of that root are not seen
- * below it; enough for the files chroot()'s caller put there (.flatpak-info). */
+ * this root cannot name it. A root is a directory of a binding as often as one
+ * of the rootfs (every session binds /dev, the desktop's own bind /tmp): the
+ * binding names it then.
+ * shortcut: bindings of that root are not seen below it; enough for the files
+ * chroot()'s caller put there (.flatpak-info). */
 static int other_root(unsigned long pid, char* out) {
     char path[PATH_MAX], root[PATH_MAX];
     for (int depth = 0; depth < 32 && pid > 1; depth++) {
@@ -961,9 +964,10 @@ static int other_root(unsigned long pid, char* out) {
         long n = sys(NR_readlinkat, AT_FDCWD, path, root, sizeof(root) - 1);
         if (n > 0) {
             root[n] = 0;
-            if (n <= cfg.root_length || memcmp(root, cfg.root, cfg.root_length) != 0 || root[cfg.root_length] != '/')
-                return 0;
-            return copy(out, PATH_MAX, root + cfg.root_length) >= 0;
+            if (n > cfg.root_length && under(root, cfg.root, cfg.root_length))
+                return copy(out, PATH_MAX, root + cfg.root_length) >= 0;
+            if (!guest_sees(root)) return 0;
+            return host_to_guest(root, out, PATH_MAX) >= 0;
         }
         pid = parent;
     }

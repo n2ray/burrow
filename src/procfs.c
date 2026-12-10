@@ -596,28 +596,17 @@ static int add_mount(struct guest_mount* out, int count, const char* guest, stru
     return count + 1;
 }
 
-/* Android's own mounts below /dev: binder, USB gadgets, cgroup v1 controllers. */
-static int android_only(const struct host_mount* m) {
-    static const char* const types[] = {"- binder ", "- functionfs ", "- cgroup "};
-    for (unsigned i = 0; i < sizeof(types) / sizeof(*types); i++)
-        for (const char* p = m->tail; *p; p++)
-            if (starts_with(p, types[i])) return 1;
-    return 0;
-}
-
-/* Whether a binding deeper than @self covers @guest. */
-static int covered(const char* guest, int self) {
-    for (int i = 0; i < cfg.bind_count; i++)
-        if (cfg.binds[i].guest_length > cfg.binds[self].guest_length && at_or_below(guest, cfg.binds[i].guest))
-            return 1;
+/* The "-" that begins a mount's type, source and super options in its @tail. */
+static const char* tail_separator(const char* tail) {
+    for (const char* p = tail; *p; p++)
+        if (p[0] == '-' && (p == tail || p[-1] == ' ') && p[1] == ' ') return p;
     return 0;
 }
 
 /* The type, source and super options of a mount's @tail (cut in place). */
 static int tail_fields(char* tail, char** type, char** source, char** super) {
-    char* p = tail;
-    while (*p && !(p[0] == '-' && (p == tail || p[-1] == ' ') && p[1] == ' ')) p++;
-    if (!*p) return 0;
+    char* p = (char*) tail_separator(tail);
+    if (p == 0) return 0;
     p += 2;
     *type = p;
     while (*p && *p != ' ') p++;
@@ -628,6 +617,35 @@ static int tail_fields(char* tail, char** type, char** source, char** super) {
     if (*p) *p++ = 0;
     *super = p;
     return 1;
+}
+
+/* Android's own mounts, which a binding of the phone's tree would show below it: binder, USB
+ * gadgets and cgroup v1 controllers under /dev, and the phone's partitions - a mount of a block
+ * device (erofs, ext4, vfat of the super, an apex loop) or an overlay of them. A vendor session
+ * binds /system, /vendor and /apex for Qualcomm's driver; what the phone mounts inside them is its
+ * own layering, not the guest's filesystems. */
+static int android_only(const struct host_mount* m) {
+    static const char* const types[] = {"- binder ", "- functionfs ", "- cgroup "};
+    for (unsigned i = 0; i < sizeof(types) / sizeof(*types); i++)
+        for (const char* p = m->tail; *p; p++)
+            if (starts_with(p, types[i])) return 1;
+    /* The type and source, read where they are: the copy tail_fields makes could cut an overlay's
+     * long super options, and take its type for none. */
+    const char* type = tail_separator(m->tail);
+    if (type == 0) return 0;
+    type += 2;
+    const char* source = type;
+    while (*source && *source != ' ') source++;
+    if (!*source) return 0;
+    return (source - type == 7 && memcmp(type, "overlay", 7) == 0) || starts_with(source + 1, "/dev/block/");
+}
+
+/* Whether a binding deeper than @self covers @guest. */
+static int covered(const char* guest, int self) {
+    for (int i = 0; i < cfg.bind_count; i++)
+        if (cfg.binds[i].guest_length > cfg.binds[self].guest_length && at_or_below(guest, cfg.binds[i].guest))
+            return 1;
+    return 0;
 }
 
 static void out_number(struct output* o, unsigned long v) {
@@ -798,7 +816,8 @@ long proc_status_open(const char* host, long flags) {
     return fd < 0 ? fd : read_only(fd, flags);
 }
 
-/* /proc's files show as empty, read-only and root's. */
+/* A made-up file of /proc or /proc/net, for stat() and statx(): it shows as empty, read-only and root's, as the
+ * kernel shows them. */
 long proc_stat(struct kstat* st) {
     long fd = sys(NR_memfd_create, "stat", MFD_CLOEXEC, 0, 0);
     if (fd < 0) return fd;
