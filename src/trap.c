@@ -1316,6 +1316,15 @@ static long l2s_path_fd(long fd, long flags) {
     return r;
 }
 
+/* Whether @path, seen from @dirfd, is the guest's /dev: the phone's own, which Android refuses to read, so Burrow
+ * serves its listing (open() of it for reading and getdents64() - video_dev_open() and video_dirents()). The
+ * permission bits have to agree with that, or a program that asks before it lists takes Android's EACCES for "no
+ * such directory". */
+static int dev_readable(long dirfd, const char* path) {
+    char guest[PATH_MAX];
+    return guest_absolute(dirfd, path, guest) >= 0 && video_dev(guest);
+}
+
 /* Whether the host path @host is a directory of the host's /sys that its mode
  * lets everyone read: SELinux denies apps most of them (/sys/dev, /sys/class),
  * where Linux lets anyone list them. Flatpak shares only those access() lets
@@ -1327,8 +1336,9 @@ static int readable_sysfs_dir(const char* host) {
     return (st.mode & S_IFMT) == S_IFDIR && (st.mode & 05) == 05;
 }
 
-/* faccessat() and faccessat2(): the made-up files of /proc and /proc/net are readable, and
- * so are the directories of /sys as on Linux. */
+/* faccessat() and faccessat2(): the made-up files of /proc and /proc/net are readable,
+ * the directories of /sys as on Linux, and the guest's /dev is a directory whose
+ * listing Burrow serves - so it may be read, though not written, as open() says. */
 static long do_access(long dirfd, const char* path, long mode, long flags) {
     char host[PATH_MAX];
     long fd, r = host_fd(dirfd, path, !(flags & AT_SYMLINK_NOFOLLOW), host, &fd);
@@ -1344,7 +1354,7 @@ static long do_access(long dirfd, const char* path, long mode, long flags) {
         int camera = video_node_of(dirfd, path);
         if (camera >= 0 && video_exists(camera)) return 0;
     }
-    if (r == -EACCES && !(mode & 2 /* W_OK */) && readable_sysfs_dir(host)) return 0;
+    if (r == -EACCES && !(mode & 2 /* W_OK */) && (readable_sysfs_dir(host) || dev_readable(dirfd, path))) return 0;
     return r;
 }
 
@@ -1806,8 +1816,9 @@ static long emulate(long nr, const uint64_t* x) {
         if (r == -EACCES && same(guest, "/proc/net/tcp")) return steam_tcp_open(guest, flags);
         /* Android refuses an app opening /dev for reading, so a program that lists it (Chrome finds the cameras
          * there) gets the rootfs's own /dev, which Burrow fills with the nodes (video_dirents); a write or an
-         * O_PATH open of it stays Android's answer. */
-        if (r == -EACCES && same(guest, "/dev") && (flags & O_ACCMODE) == O_RDONLY && !(flags & (O_CREAT | O_PATH)))
+         * O_PATH open of it stays Android's answer. Any spelling of the directory is served alike: a shell's glob of
+         * the nodes opens "/dev/". */
+        if (r == -EACCES && video_dev(guest) && (flags & O_ACCMODE) == O_RDONLY && !(flags & (O_CREAT | O_PATH)))
             return video_dev_open(flags);
         return r;
     }

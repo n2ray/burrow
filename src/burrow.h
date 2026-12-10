@@ -227,6 +227,7 @@ long do_kcmp(const uint64_t* x);
 
 /* video.c: the phone's cameras as /dev/video* (V4L2), answered by the session's camera service. */
 int video_node(const char* guest);         /* the node of this guest path, -1 if it is no camera's */
+int video_dev(const char* guest);          /* whether this guest path is /dev itself, however it is spelled */
 long video_open(int node, long flags);     /* a descriptor of it, or -errno */
 long video_ioctl(long fd, uint32_t code, void* arg);
 int video_exists(int node);
