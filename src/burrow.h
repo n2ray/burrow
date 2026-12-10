@@ -246,6 +246,7 @@ struct config {
     char ipc[512];           /* SysV IPC's directory, a host path: in the first root, which chroot() keeps */
     char x86[512];           /* the x86 programs' interpreter (-x, FEX), a guest path; empty if none */
     long exec_fd;            /* the program's open file for the interpreter (AT_EXECFD), -1 if none */
+    long prog_fd;            /* the guest program's open file, which the loader maps, -1 if none */
     char hostname[65];       /* the guest's /etc/hostname at launch, uname()'s nodename; empty for the kernel's */
     int allow_app_ports;     /* a guest may connect to the app's own loopback servers (--allow-app-ports) */
 };

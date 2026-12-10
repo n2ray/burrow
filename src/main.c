@@ -221,6 +221,7 @@ static void launch(long argc, char** argv, char** envp) {
     if (root == 0 || i >= argc)
         die("usage: burrow -r ROOTFS [-b HOST[:GUEST]]... [-k GUEST]... [-w DIR] [-d DNS_PORT] [-s STATS_FILE] [-x X86_INTERPRETER] [--robust] [--allow-app-ports] PROGRAM [ARG]...", 0);
     cfg.exec_fd = -1;
+    cfg.prog_fd = -1;
 
     long fd = sys(NR_openat, AT_FDCWD, root, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
     if (fd < 0 || (cfg.root_length = fd_path(fd, cfg.root, sizeof(cfg.root))) <= 1) die("cannot open the rootfs ", root);

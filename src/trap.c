@@ -1272,6 +1272,12 @@ static int shebang(char* head, long n, char** interpreter, char** argument) {
     return **interpreter != 0;
 }
 
+/* An execve() that fails leaves nothing behind: closes @fd and returns @r. */
+static long failed(long fd, long r) {
+    if (fd >= 0) sys(NR_close, fd, 0, 0, 0);
+    return r;
+}
+
 long emulate_execve(long dirfd, const char* path, char* const* argv, char* const* envp, long flags) {
     char guest[PATH_MAX], host[PATH_MAX], resolved[PATH_MAX];
     char heads[4][256];
@@ -1304,29 +1310,33 @@ long emulate_execve(long dirfd, const char* path, char* const* argv, char* const
                                * itself: scripts' are ignored, as by Linux */
     char x86_host[PATH_MAX]; /* an x86 program, run by cfg.x86 */
     x86_host[0] = 0;
+    /* The program's file, kept open across the execve(): the loader maps it, so the
+     * ELF is opened and its header read once, not again in the new process. */
+    long prog_fd = -1;
     for (int depth = 0;; depth++) {
         struct kstat st;
         r = to_host(guest, !(flags & AT_SYMLINK_NOFOLLOW), host, resolved);
         if (r >= 0) r = sys(NR_newfstatat, AT_FDCWD, host, &st, 0);
         /* -x names an interpreter that is not installed (yet): as with none. */
-        if (r < 0) return x86_host[0] && r == -ENOENT ? -ENOEXEC : r;
-        if ((st.mode & S_IFMT) != S_IFREG) return -EACCES;
+        if (r < 0) return x86_host[0] && r == -ENOENT ? failed(prog_fd, -ENOEXEC) : r;
+        if ((st.mode & S_IFMT) != S_IFREG) return failed(prog_fd, -EACCES);
         if (depth == 0) set_ids_mode = st.mode & (S_ISGID | (setuid_file(st.mode, st.uid) ? S_ISUID : 0));
         r = sys(NR_faccessat, AT_FDCWD, host, X_OK, 0);
-        if (r < 0) return r;
-        long fd = sys(NR_openat, AT_FDCWD, host, O_RDONLY | O_CLOEXEC, 0);
-        if (fd < 0) return fd;
+        if (r < 0) return failed(prog_fd, r);
+        long fd = sys(NR_openat, AT_FDCWD, host, O_RDONLY, 0); /* no O_CLOEXEC: it crosses the execve() */
+        if (fd < 0) return failed(prog_fd, fd);
+        if (prog_fd >= 0) sys(NR_close, prog_fd, 0, 0, 0); /* a script's or x86 program's own file */
+        prog_fd = fd;
         char* h = heads[depth];
         long n = sys(NR_pread64, fd, h, sizeof(heads[0]) - 1, 0);
-        sys(NR_close, fd, 0, 0, 0);
-        if (n < 0) return n;
+        if (n < 0) return failed(prog_fd, n);
         h[n] = 0;
         if (n >= 20 && h[0] == 0x7f && h[1] == 'E' && h[2] == 'L' && h[3] == 'F') {
             uint16_t machine = *(uint16_t*) (h + 18);
             if (h[4] == 2 /* ELFCLASS64 */ && machine == 183 /* EM_AARCH64 */) break;
             int x86 = (h[4] == 2 && machine == 62 /* EM_X86_64 */) || (h[4] == 1 && machine == 3 /* EM_386 */);
-            if (!x86 || !cfg.x86[0] || x86_host[0]) return -ENOEXEC;
-            if (depth == 3) return -ELOOP;
+            if (!x86 || !cfg.x86[0] || x86_host[0]) return failed(prog_fd, -ENOEXEC);
+            if (depth == 3) return failed(prog_fd, -ELOOP);
             /* As binfmt_misc with flags "POC" (FEX's): "interpreter file argv[0] args[1..]",
              * the file open in AT_EXECFD, the file's set-ids. */
             copy(x86_host, sizeof(x86_host), host);
@@ -1337,12 +1347,12 @@ long emulate_execve(long dirfd, const char* path, char* const* argv, char* const
             file = cfg.x86;
             flags &= ~AT_SYMLINK_NOFOLLOW;
             r = guest_absolute(AT_FDCWD, cfg.x86, guest);
-            if (r < 0) return r;
+            if (r < 0) return failed(prog_fd, r);
             continue;
         }
         char *interpreter, *argument;
-        if (!shebang(h, n, &interpreter, &argument)) return -ENOEXEC;
-        if (depth == 3) return -ELOOP;
+        if (!shebang(h, n, &interpreter, &argument)) return failed(prog_fd, -ENOEXEC);
+        if (depth == 3) return failed(prog_fd, -ELOOP);
         const char* rest[12];
         int rest_count = head_count - 1;
         memcpy(rest, head + 1, rest_count * sizeof(*rest));
@@ -1355,7 +1365,7 @@ long emulate_execve(long dirfd, const char* path, char* const* argv, char* const
         file = interpreter;
         flags &= ~AT_SYMLINK_NOFOLLOW;
         r = guest_absolute(AT_FDCWD, interpreter, guest);
-        if (r < 0) return r;
+        if (r < 0) return failed(prog_fd, r);
         set_ids_mode = 0;
     }
 
@@ -1368,7 +1378,7 @@ long emulate_execve(long dirfd, const char* path, char* const* argv, char* const
     long state_size = 3 * PATH_MAX + MAX_BINDS * 800 + 160;
     long size = words * 8 + state_size;
     char** block = map(size);
-    if (block == 0) return -ENOMEM;
+    if (block == 0) return failed(prog_fd, -ENOMEM);
     char* state = (char*) (block + words);
     memcpy(state, "BURROW=", 7);
     /* Set-user-ID and set-group-ID programs (sudo, su, Chromium's sandbox
@@ -1385,15 +1395,17 @@ long emulate_execve(long dirfd, const char* path, char* const* argv, char* const
     exec_caps();
     long exec_fd = x86_host[0] ? sys(NR_openat, AT_FDCWD, x86_host, O_RDONLY, 0) : -1;
     cfg.exec_fd = exec_fd;
+    cfg.prog_fd = prog_fd;
     r = x86_host[0] && exec_fd < 0 ? exec_fd : encode_config(state + 7, state_size - 7, resolved, host, name);
     cfg.exec_fd = -1;
+    cfg.prog_fd = -1;
     for (int i = 0; i < ID_COUNT; i++) set_id(i, old_ids[i]);
     for (int i = 0; i < CAP_SET_COUNT; i++) set_caps(i, old_caps[i]);
     cfg.securebits = old_securebits;
     if (r < 0) {
         if (x86_host[0] && exec_fd >= 0) sys(NR_close, exec_fd, 0, 0, 0);
         sys(NR_munmap, block, size, 0, 0);
-        return r;
+        return failed(prog_fd, r);
     }
     char** new_argv = block;
     long a = 0;
@@ -1410,7 +1422,7 @@ long emulate_execve(long dirfd, const char* path, char* const* argv, char* const
     r = sys(NR_execve, cfg.self, new_argv, new_envp, 0);
     if (x86_host[0]) sys(NR_close, exec_fd, 0, 0, 0);
     sys(NR_munmap, block, size, 0, 0);
-    return r;
+    return failed(prog_fd, r);
 }
 
 /* openat()/openat2() of @host; @a and @b are the call's third and fourth

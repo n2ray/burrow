@@ -60,6 +60,7 @@ long encode_config(char* to, long size, const char* exe, const char* host_exe, c
     at = put(at, end, cfg.ipc);
     at = put(at, end, cfg.x86);
     at = put_number(at, end, (unsigned long) (cfg.exec_fd + 1));
+    at = put_number(at, end, (unsigned long) (cfg.prog_fd + 1));
     at = put(at, end, cfg.hostname);
     at = put_number(at, end, (unsigned long) cfg.allow_app_ports);
     at = put_number(at, end, (unsigned long) cfg.group_count);
@@ -135,6 +136,8 @@ int decode_config(const char* s) {
         !take(&s, cfg.x86, sizeof(cfg.x86)) || !take_number(&s, &v))
         return 0;
     cfg.exec_fd = (long) v - 1;
+    if (!take_number(&s, &v)) return 0;
+    cfg.prog_fd = (long) v - 1;
     if (!take(&s, cfg.hostname, sizeof(cfg.hostname))) return 0;
     if (!take_number(&s, &v)) return 0;
     cfg.allow_app_ports = (int) v;
