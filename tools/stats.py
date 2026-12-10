@@ -21,7 +21,7 @@ import sys
 
 SYSCALLS = 512
 MAGIC = 0x31737473776F7262
-STEPS = {500: "(path probe)", 501: "(path walk)", 502: "(direct open)"}
+STEPS = {500: "(path probe)", 501: "(path walk)", 502: "(path direct open)", 503: "(path cache)"}
 COUNTERS = 16 + 3 * 8 * SYSCALLS
 RING, SAMPLE = 1024, 128  # entries; bytes each: seq, nr, walk, ticks, path[104]
 

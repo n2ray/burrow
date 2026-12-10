@@ -221,6 +221,7 @@ static void launch(long argc, char** argv, char** envp) {
     if (root == 0 || i >= argc)
         die("usage: burrow -r ROOTFS [-b HOST[:GUEST]]... [-k GUEST]... [-w DIR] [-d DNS_PORT] [-s STATS_FILE] [-x X86_INTERPRETER] [--robust] [--allow-app-ports] PROGRAM [ARG]...", 0);
     cfg.exec_fd = -1;
+    cfg.prog_fd = -1;
 
     long fd = sys(NR_openat, AT_FDCWD, root, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
     if (fd < 0 || (cfg.root_length = fd_path(fd, cfg.root, sizeof(cfg.root))) <= 1) die("cannot open the rootfs ", root);
@@ -239,6 +240,7 @@ static void launch(long argc, char** argv, char** envp) {
     /* Before any path: Android may trap a syscall of ours (openat2), and the
      * handler turns that into ENOSYS instead of a death by SIGSYS. */
     install_handler();
+    path_cache_switch(envp);
     dri_init();
     /* -k: what the guest finds at these paths now (a binding, or a directory
      * of the rootfs) is bound there again in every root it chroot()s or
@@ -307,6 +309,7 @@ void burrow_main(long* sp) {
         if (!decode_config(envp[e] + 7)) die("bad state in BURROW", 0);
         remove_env(envp, e);
         install_handler();
+        path_cache_switch(envp); /* execve() emptied it: its cache goes with the image */
         load_and_run(sp);
     }
     launch(argc, argv, envp);

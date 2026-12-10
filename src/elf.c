@@ -1,7 +1,7 @@
 /*
- * Maps the guest program (cfg.host_exe) and its ELF interpreter into this
- * process, as the kernel's execve() would, and starts it on the stack the
- * kernel built for Burrow.
+ * Maps the guest program (the file cfg.prog_fd, which emulate_execve() opened) and
+ * its ELF interpreter into this process, as the kernel's execve() would, and starts
+ * it on the stack the kernel built for Burrow.
  */
 
 #include "burrow.h"
@@ -48,10 +48,8 @@ static uint64_t up(uint64_t v) { return (v + page_size - 1) & ~(page_size - 1); 
 
 static int is_error(long r) { return r < 0 && r > -4096; }
 
-/* Maps the ELF file @host; its PT_INTERP into @interp (guest path) if any. */
-static void map_elf(const char* host, struct image* out, char* interp) {
-    long fd = sys(NR_openat, AT_FDCWD, host, O_RDONLY | O_CLOEXEC, 0);
-    if (fd < 0) die("cannot open ", host);
+/* Maps the ELF file @fd; its PT_INTERP into @interp (guest path) if any. */
+static void map_elf_fd(long fd, const char* host, struct image* out, char* interp) {
     struct ehdr eh;
     struct phdr ph[64];
     if (sys(NR_pread64, fd, &eh, sizeof(eh), 0) != sizeof(eh) || eh.ident[0] != 0x7f || eh.ident[1] != 'E' ||
@@ -109,7 +107,6 @@ static void map_elf(const char* host, struct image* out, char* interp) {
             if (is_error(r)) die("cannot map the bss of ", host);
         }
     }
-    sys(NR_close, fd, 0, 0, 0);
     out->base = bias;
     out->entry = bias + eh.entry;
     out->phnum = eh.phnum;
@@ -137,12 +134,16 @@ void load_and_run(long* sp) {
 
     struct image program, interpreter = {0, 0, 0, 0};
     char interp[PATH_MAX], host[PATH_MAX];
-    map_elf(cfg.host_exe, &program, interp);
+    map_elf_fd(cfg.prog_fd, cfg.host_exe, &program, interp);
+    sys(NR_close, cfg.prog_fd, 0, 0, 0);
     uint64_t entry = program.entry;
     if (interp[0]) {
         long r = to_host(interp, 1, host, 0);
         if (r < 0) die("cannot find the interpreter ", interp);
-        map_elf(host, &interpreter, 0);
+        long fd = sys(NR_openat, AT_FDCWD, host, O_RDONLY | O_CLOEXEC, 0);
+        if (fd < 0) die("cannot open ", host);
+        map_elf_fd(fd, host, &interpreter, 0);
+        sys(NR_close, fd, 0, 0, 0);
         entry = interpreter.entry;
     }
     for (uint64_t* a = auxv; a[0] != AT_NULL; a += 2) {

@@ -246,6 +246,7 @@ struct config {
     char ipc[512];           /* SysV IPC's directory, a host path: in the first root, which chroot() keeps */
     char x86[512];           /* the x86 programs' interpreter (-x, FEX), a guest path; empty if none */
     long exec_fd;            /* the program's open file for the interpreter (AT_EXECFD), -1 if none */
+    long prog_fd;            /* the guest program's open file, which the loader maps, -1 if none */
     char hostname[65];       /* the guest's /etc/hostname at launch, uname()'s nodename; empty for the kernel's */
     int allow_app_ports;     /* a guest may connect to the app's own loopback servers (--allow-app-ports) */
 };
@@ -325,6 +326,11 @@ int guest_walked(const char* resolved_guest);
 void record_root(void);
 /* The bindings or the root changed: what path.c remembers of guest directories goes. */
 void bindings_changed(void);
+/* A path-mutating call (see path_mutates()): every path remembered may answer another way now. */
+int path_mutates(long nr);
+void paths_changed(void);
+/* BURROW_NO_PATH_CACHE=1 in the environment: the path cache off, for A/B. */
+void path_cache_switch(char** envp);
 /* Whether the guest sees the host path @host (in the root or a binding). */
 int guest_sees(const char* host);
 /* host_path() for a call that creates nothing, in one walk when it can: *@fd
@@ -357,7 +363,7 @@ long managed_exec_private(const uint64_t *args);
 long emulate_execve(long dirfd, const char* path, char* const* argv, char* const* envp, long flags);
 
 /* Statistics (-s): Burrow's own steps, counted past the syscalls. */
-enum { STATS_PROBE = 500, STATS_WALK = 501, STATS_OPEN = 502 };
+enum { STATS_PROBE = 500, STATS_WALK = 501, STATS_OPEN = 502, STATS_CACHE = 503 };
 uint64_t stats_start(void);
 void stats_step(int step, uint64_t start);
 
