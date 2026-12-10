@@ -555,7 +555,7 @@ void path_cache_switch(char** envp) {
 static void path_cache_init(void) {
     char path[PATH_MAX];
     long n = length_of(cfg.ipc) - 16; /* "/tmp/.burrow-ipc", as main.c put it there */
-    if (no_path_cache || changes != 0 || n <= 0 || n + 16 >= (long) sizeof(path)) return;
+    if (no_path_cache || changes != 0 || n <= 1 || n + 16 >= (long) sizeof(path)) return;
     memcpy(path, cfg.ipc, n);
     memcpy(path + n, ".burrow-paths", 14);
     long fd = sys(NR_openat, AT_FDCWD, path, 2 /* O_RDWR */ | O_CREAT | O_CLOEXEC, 0600);
