@@ -152,6 +152,23 @@ int main(int argc, char **argv)
             fail("QUERYCAP", why);
         }
     }
+    /* The unique id a browser keys a camera by: Firefox's is bus_info, and two cameras that answer with one and the
+     * same id are one camera to it - the second can never be chosen, and it cannot tell them apart. Opening the second
+     * camera is also how a program does it while it enumerates (Firefox opens every node), and the first camera's
+     * buffers have to answer afterwards all the same: each session has its own ring. */
+    {
+        int front = open("/dev/video1", O_RDWR);
+        struct v4l2_capability fc = {0};
+        if (cap.bus_info[0] && front >= 0 && ioctl(front, VIDIOC_QUERYCAP, &fc) == 0 && fc.bus_info[0] &&
+            strcmp((char *)cap.bus_info, (char *)fc.bus_info))
+            ok("QUERYCAP: each camera has its own bus_info, the id a browser knows it by");
+        else {
+            char why[128];
+            snprintf(why, sizeof why, "video0 '%s', video1 '%s'", (char *)cap.bus_info, (char *)fc.bus_info);
+            fail("QUERYCAP: each camera has its own bus_info", why);
+        }
+        if (front >= 0) close(front);
+    }
     /* a camera that sends nothing: DQBUF waits, a signal interrupts it, and STREAMOFF still ends the stream */
     if (!strcmp(mode, "silent")) {
         struct v4l2_format f = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE};
@@ -231,6 +248,38 @@ int main(int argc, char **argv)
         ok("S_FMT: what was asked for");
     else
         fail("S_FMT: what was asked for", "adjusted");
+
+    /* What a program that asks before it streams gets: the answer is the request as it would be applied, not the
+     * format the stream happens to be set to (Firefox builds a camera's whole list of sizes out of TRY_FMT, and takes
+     * an echoed size as one the camera has), and a format this device does not carry is refused rather than
+     * substituted (or the program would ask to stream a format that never comes). */
+    struct v4l2_format attempt = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE};
+    attempt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
+    attempt.fmt.pix.width = 320;
+    attempt.fmt.pix.height = 240;
+    if (ioctl(fd, VIDIOC_TRY_FMT, &attempt) == 0 && attempt.fmt.pix.width == 320 && attempt.fmt.pix.height == 240 &&
+        attempt.fmt.pix.pixelformat == V4L2_PIX_FMT_YUYV && attempt.fmt.pix.sizeimage == 320 * 240 * 2)
+        ok("TRY_FMT: the size and format asked about (320x240 YUYV), not the stream's");
+    else {
+        char why[128];
+        snprintf(why, sizeof why, "%.4s %ux%u", (char *)&attempt.fmt.pix.pixelformat, attempt.fmt.pix.width,
+                 attempt.fmt.pix.height);
+        fail("TRY_FMT: the size and format asked about (320x240 YUYV)", why);
+    }
+    struct v4l2_format settled = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE};
+    if (ioctl(fd, VIDIOC_G_FMT, &settled) == 0 && settled.fmt.pix.width == width && settled.fmt.pix.height == height &&
+        settled.fmt.pix.pixelformat == V4L2_PIX_FMT_NV12)
+        ok("TRY_FMT left the stream as it was");
+    else
+        fail("TRY_FMT left the stream as it was", "G_FMT says otherwise");
+    struct v4l2_format mjpeg = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE};
+    mjpeg.fmt.pix.pixelformat = V4L2_PIX_FMT_MJPEG;
+    mjpeg.fmt.pix.width = 640;
+    mjpeg.fmt.pix.height = 480;
+    if (ioctl(fd, VIDIOC_TRY_FMT, &mjpeg) < 0 && errno == EINVAL)
+        ok("TRY_FMT of MJPEG: refused, not silently substituted");
+    else
+        fail("TRY_FMT of MJPEG: refused, not silently substituted", "it answered");
 
     /* c) buffers, as a browser asks for them, and the frames */
     struct v4l2_requestbuffers rb = {.count = 4, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP};
