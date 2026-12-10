@@ -2068,7 +2068,6 @@ static long emulate(long nr, const uint64_t* x) {
          * O_RDONLY and dies.  Chrome copes with the refusal (POSIX shm in /dev/shm); see README. */
         if (r >= 0) r = l2s_path_fd(open_as_root(NR_openat, host, flags, flags, (long) x[3]), flags);
         if (r >= 0 && (flags & O_PATH)) note_opened(r, resolved);
-        if (r == -EACCES && same(guest, "/proc/net/tcp")) return steam_tcp_open(guest, flags);
         /* Android refuses an app opening /dev for reading, so a program that lists it (Chrome finds the cameras
          * there) gets the rootfs's own /dev, which Burrow fills with the nodes (video_dirents); a write or an
          * O_PATH open of it stays Android's answer. Any spelling of the directory is served alike: a shell's glob of
