@@ -3,7 +3,9 @@ import ctypes
 import errno
 import fcntl
 import os
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -87,6 +89,74 @@ if pid == 0:
     os.setuid(0)
     os._exit(0 if os.getresuid() == (1000, 0, 0) else 1)
 ok(os.waitpid(pid, 0)[1] == 0, "setresuid with a saved 0, then setuid(0)")
+
+# A set-uid file the session owns is root's: the sandbox helper of an embedded
+# browser checks its own file that way (r50-wechat), and running the file takes
+# root's ids. Every file of a lab rootfs is really the session's (chown is faked),
+# so the "another uid" case cannot be made here; the rule it shares with every
+# file the session does not own is that nothing changes.
+id_program = shutil.which("id")
+suid = d + "/setuid-id"
+plain = d + "/plain-id"
+
+
+def mode_of(path):
+    return os.stat(path).st_mode & 0o7777
+
+
+def euid_of(argv):
+    out = subprocess.run(argv, capture_output=True, text=True).stdout
+    m = re.search(r"euid=(\d+)", out) or re.search(r"uid=(\d+)", out)
+    return int(m.group(1)) if m else None
+
+
+def as_user(uid, checks):
+    """@checks run in a child that dropped to @uid; the parent prints its lines."""
+    r, w = os.pipe()
+    pid = harness.fork()
+    if pid == 0:
+        os.close(r)
+        out = []
+
+        def check(cond, what):
+            out.append(("ok   " if cond else "FAIL ") + what)
+
+        os.setgroups([])
+        os.setresgid(uid, uid, uid)
+        os.setresuid(uid, uid, uid)
+        checks(check)
+        os.write(w, "\n".join(out).encode())
+        os._exit(0)
+    os.close(w)
+    child = b""
+    while True:
+        b = os.read(r, 4096)
+        if not b:
+            break
+        child += b
+    os.close(r)
+    for line in child.decode().splitlines():
+        ok(line.startswith("ok"), "uid %d: %s" % (uid, line[5:]))
+    ok(os.waitpid(pid, 0)[1] == 0, "uid %d ran its checks" % uid)
+
+
+shutil.copy(id_program, suid)
+os.chmod(suid, 0o4755)
+shutil.copy(id_program, plain)
+os.chmod(plain, 0o755)
+ok((os.stat(suid).st_uid, oct(mode_of(suid))) == (0, "0o4755"), "a set-uid file of the session's is root's, mode 4755")
+ok(euid_of([suid]) == 0, "root runs it as root")
+
+
+def app_checks(check):
+    check(os.stat(suid).st_uid == 0 and mode_of(suid) == 0o4755, "the app's set-uid file shows as root's, mode 4755")
+    check(os.stat(plain).st_uid == 1000 and mode_of(plain) == 0o755, "a file without the bit is not root's")
+    check(os.access(suid, os.X_OK), "the app's set-uid file is its to execute")
+    check(euid_of([suid]) == 0, "running it takes root's ids")
+    check(euid_of([plain]) == 1000, "running a plain file takes nothing")
+
+
+as_user(1000, app_checks)
 
 # uname()'s nodename is the guest's /etc/hostname, read at launch as a boot sets it (Android's is "localhost").
 try:

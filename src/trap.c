@@ -220,10 +220,15 @@ long install_filter(void) {
 static uint32_t id(int which) { return __atomic_load_n(&cfg.ids[which], __ATOMIC_RELAXED); }
 static void set_id(int which, uint32_t value) { __atomic_store_n(&cfg.ids[which], value, __ATOMIC_RELAXED); }
 
-/* Files the app owns show as the saved set-ids': root until a program drops
- * its ids (apt's _apt then finds its own files). */
-static void fake_owner(uint32_t* uid, uint32_t* gid) {
-    if (*uid == cfg.real_uid) *uid = id(SUID);
+/* A set-uid file the session owns is the guest's root's: the app is that root,
+ * so the file shows as root's 4755 and running it takes root's ids (a browser's
+ * sandbox helper is only usable when its own file says so). */
+static int setuid_file(uint32_t mode, uint32_t uid) { return (mode & S_ISUID) && uid == cfg.real_uid; }
+
+/* Files the app owns show as the saved set-ids' - a set-uid one as root's - until
+ * a program drops its ids (apt's _apt then finds its own files). */
+static void fake_owner(uint32_t* uid, uint32_t* gid, uint32_t mode) {
+    if (*uid == cfg.real_uid) *uid = setuid_file(mode, *uid) ? 0 : id(SUID);
     if (*gid == cfg.real_gid) *gid = id(SGID);
 }
 
@@ -406,7 +411,7 @@ static void fake_stat(long r, struct kstat* st) {
     if (kgsl_device(st->mode, st->rdev)) st->rdev = (226u << 8) | 128u;
     if (on_shared_storage((st->dev >> 8) & 0xfff, (st->dev & 0xff) | ((st->dev >> 12) & 0xfff00)))
         st->uid = cfg.real_uid, st->gid = cfg.real_gid;
-    fake_owner(&st->uid, &st->gid);
+    fake_owner(&st->uid, &st->gid, st->mode);
 }
 
 static void fake_statx(long r, struct kstatx* stx) {
@@ -415,7 +420,7 @@ static void fake_statx(long r, struct kstatx* stx) {
     uint32_t uid = (stx->mask & STATX_UID) ? stx->uid : ~0u;
     uint32_t gid = (stx->mask & STATX_GID) ? stx->gid : ~0u;
     if (on_shared_storage(stx->dev_major, stx->dev_minor)) uid = cfg.real_uid, gid = cfg.real_gid;
-    fake_owner(&uid, &gid);
+    fake_owner(&uid, &gid, stx->mode);
     if (stx->mask & STATX_UID) stx->uid = uid;
     if (stx->mask & STATX_GID) stx->gid = gid;
 }
@@ -1029,7 +1034,8 @@ long emulate_execve(long dirfd, const char* path, char* const* argv, char* const
     long l = 0;
     while (b[l] && b[l] != '/' && l < 15) name[l] = b[l], l++;
     name[l] = 0;
-    uint32_t set_ids_mode = 0; /* S_ISUID and S_ISGID of the file itself (scripts' are ignored, as by Linux) */
+    uint32_t set_ids_mode = 0; /* S_ISUID (a file the session owns, see setuid_file()) and S_ISGID of the file
+                               * itself: scripts' are ignored, as by Linux */
     char x86_host[PATH_MAX]; /* an x86 program, run by cfg.x86 */
     x86_host[0] = 0;
     for (int depth = 0;; depth++) {
@@ -1039,7 +1045,7 @@ long emulate_execve(long dirfd, const char* path, char* const* argv, char* const
         /* -x names an interpreter that is not installed (yet): as with none. */
         if (r < 0) return x86_host[0] && r == -ENOENT ? -ENOEXEC : r;
         if ((st.mode & S_IFMT) != S_IFREG) return -EACCES;
-        if (depth == 0) set_ids_mode = st.mode & (S_ISUID | S_ISGID);
+        if (depth == 0) set_ids_mode = st.mode & (S_ISGID | (setuid_file(st.mode, st.uid) ? S_ISUID : 0));
         r = sys(NR_faccessat, AT_FDCWD, host, X_OK, 0);
         if (r < 0) return r;
         long fd = sys(NR_openat, AT_FDCWD, host, O_RDONLY | O_CLOEXEC, 0);
@@ -1098,9 +1104,9 @@ long emulate_execve(long dirfd, const char* path, char* const* argv, char* const
     if (block == 0) return -ENOMEM;
     char* state = (char*) (block + words);
     memcpy(state, "BURROW=", 7);
-    /* Set-user-ID and set-group-ID programs (sudo, su): every file is the
-     * app's, shown as root's to root, so they take root's ids. The old ids
-     * come back if the execve() fails. */
+    /* Set-user-ID and set-group-ID programs (sudo, su, Chromium's sandbox
+     * helper): the file is the app's and shows as root's (fake_owner()), so it
+     * takes root's ids. The old ids come back if the execve() fails. */
     uint32_t old_ids[ID_COUNT];
     for (int i = 0; i < ID_COUNT; i++) old_ids[i] = id(i);
     if (set_ids_mode & S_ISUID) set_id(EUID, 0), set_id(SUID, 0), set_id(FSUID, 0);
