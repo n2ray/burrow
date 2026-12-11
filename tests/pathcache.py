@@ -4,9 +4,10 @@
 # served a stale answer would show it as the *host's* meaning of a path: a symlink
 # made in the guest (an absolute one) names no such path on the host.
 #
-# stat(), lstat(), access() and the xattr calls are the ones Burrow resolves a path
-# for alone (open() asks for the guest's own name of it too, and is not served by
-# the cache): the checks below are those calls.
+# stat(), lstat(), access(), the xattr calls and open() are the ones Burrow
+# resolves a path for alone (the guest's own name of it is asked for a socket's,
+# and for an open() only where the session mounts of its own): the checks below
+# are those calls.
 import ctypes
 import errno
 import os
@@ -122,6 +123,24 @@ in_child(lambda: (os.unlink(d + "/a/b/g"), os.rename(d + "/a/b", d + "/b"), os.m
                   open(d + "/a/b/g", "w").write("brand-new-content")))
 ok(os.stat(d + "/a/b/g").st_size == len("brand-new-content"), "a directory replaced: its name is a new file")
 ok(ino(d + "/a/b/f") == "E2", "...and what was there is gone")
+
+# open() is served by the cache as well: a directory renamed away and another put
+# in its place by another process answers through the name that is there now, and
+# O_CREAT makes its file in that one.
+os.makedirs(d + "/o/p")
+with open(d + "/o/p/f", "w") as out:
+    out.write("old")
+ok(read(d + "/o/p/f") == "old", "open of a file")
+in_child(lambda: (os.rename(d + "/o/p", d + "/o/q"), os.symlink(d + "/other", d + "/o/p")))
+ok(read(d + "/o/p/f") == "two", "a directory renamed away and replaced by a symlink: open follows it")
+ok(read(d + "/o/q/f") == "old", "...and its old name opens the old file")
+fd = os.open(d + "/o/p/created", os.O_CREAT | os.O_WRONLY, 0o644)
+os.write(fd, b"made")
+os.close(fd)
+ok(read(d + "/o/q/created") == "E2", "O_CREAT through the new name makes no file in the old directory")
+ok(read(d + "/other/created") == "made", "...the file is the directory's the name names now")
+os.unlink(d + "/o/p")
+os.unlink(d + "/other/created")
 
 # /proc: the magic links are never the cache's (a path through /proc/<pid>/root or
 # /proc/self/fd/<n> is resolved from the descriptor), also after a rename.

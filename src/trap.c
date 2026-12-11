@@ -2100,7 +2100,12 @@ static long emulate(long nr, const uint64_t* x) {
         if (r != -ELOOP && r != -EINVAL && r != -EACCES) return l2s_path_fd(r, flags);
         int follow = !(flags & O_NOFOLLOW) && (flags & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL);
         char resolved[PATH_MAX];
-        r = to_host(guest, follow, host, resolved);
+        /* The guest's own name of the path is note_opened()'s, and that is asked only where a
+         * session reports its own mounts (a mount() of the guest's own, which the name it
+         * was given has to say). Elsewhere the open is served by the path cache: it was, of
+         * all the path calls, the one that never was, and it is the one build, git and apt
+         * make most (18, 26 and 30% of their traps). */
+        r = to_host(guest, follow, host, own_namespace ? resolved : 0);
         /* /proc/self/fd/N of a descriptor this process holds is left to the kernel, which refuses a memfd
          * (SELinux; a pipe or a regular file reopens).  A dup() of N would answer it, but not as the reopen: it
          * keeps the target's access mode, and a caller that reopens a *writable* memfd read-only (Chromium's

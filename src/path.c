@@ -616,8 +616,8 @@ static void link_remember(const char* path, long link, const struct kstat* st, c
  *
  * A binding changed (mount(), chroot()) answers another host path for the same
  * guest path: bindings_changed() is one more of those changes. Callers that want
- * the guest's own name of a path (getsockname()) ask @resolved, and are not
- * served.
+ * the guest's own name of a path (getsockname(), and openat() in a session that
+ * mounts of its own) ask @resolved, and are not served.
  *
  * Direct-mapped, shared by the threads: an entry's seq is odd while it is
  * written, and a reader that sees it change ignores what it read. */
@@ -1329,6 +1329,9 @@ long host_fd(long dirfd, const char* path, int follow, char* host, long* fd) {
 }
 
 long open_direct(const char* guest, long flags, long mode) {
+    /* Without openat2 this is no one call -- a stat of every directory, and then the open, as
+     * to_host() makes them -- and it is the one path call the path cache never served. */
+    if (no_openat2) return -ELOOP;
     char host[PATH_MAX];
     if (!direct(guest)) return -ELOOP;
     uint64_t start = stats_start();

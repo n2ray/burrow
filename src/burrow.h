@@ -345,7 +345,8 @@ int guest_sees(const char* host);
 long host_fd(long dirfd, const char* path, int follow, char* host, long* fd);
 /* openat() in one walk, when the kernel resolves the path as we would: a
  * plain path and no symlink. -ELOOP, -EINVAL (openat2() is stricter) and
- * -EACCES (the fake root's permissions) mean taking to_host()'s way. */
+ * -EACCES (the fake root's permissions) mean taking to_host()'s way. Where the
+ * kernel has no openat2 it is to_host()'s way already: -ELOOP. */
 long open_direct(const char* guest, long flags, long mode);
 
 /* trap.c */
