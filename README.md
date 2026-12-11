@@ -98,9 +98,12 @@ costs compare directly, the others give the order of magnitude.
   program that writes its way past the cap fills the disk as it could through its home directory.
 - SysV shared memory, semaphores and message queues: the kernel's own where it provides them (a
   desktop, a plain Linux rootfs); where the app's policy refuses them, as on Android, they are
-  files in the rootfs's `/tmp/.burrow-ipc` (`fakeroot-sysv` works). The emulation's ids are the
-  sandbox's alone, which no process outside can attach: an X client could not give its X server a
-  window's pixels (MIT-SHM), and drew without shared memory.
+  files in the rootfs's `/tmp/.burrow-ipc` (`fakeroot-sysv` works), named by the id and `r<id>`
+  once marked removed.  An id is a file, so a process outside the sandbox can attach it too, and the
+  X server does: a guest client hands it a segment's id (MIT-SHM, `XShmAttach`, which every Chromium
+  pool uses) and the server maps `<rootfs>/tmp/.burrow-ipc/<id>` as the same uid -- xdesk's X server
+  is told where by `XDESK_BURROW_IPC` (lorie's `shm/shmem.c`), and without it a client that asks that
+  way gets no shared memory and draws whole images instead.
 - On Android: the files of `/proc` SELinux refuses to apps, made up
   (`/proc/version`, `/proc/stat`, `/proc/uptime`...); `/proc/self/fd/N` is
   left to the kernel, which reopens a pipe or a file but refuses a memfd

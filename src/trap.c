@@ -51,11 +51,11 @@ static const uint16_t trapped[] = {
 static const uint16_t robust_only[] = {NR_munmap, 216 /* mremap */, NR_set_robust_list, NR_get_robust_list};
 
 /* SysV IPC (semaphores, message queues, shared memory; sysv.c).  Trapped only where the kernel refuses
- * them -- Android's app policy.  Where the kernel provides them, the objects must be the kernel's own:
- * an X client hands the X server a window's pixels through shmget()/shmat() (MIT-SHM) and the server
- * attaches that segment by id from outside the sandbox, which no id of sysv.c's (a file of the rootfs)
- * can answer.  Every client then falls back to sending whole images over the socket -- WeChat paints a
- * placeholder where its login QR should be, because the picture only arrives through shared memory. */
+ * them -- Android's app policy.  Where the kernel provides them, the objects must be the kernel's own: an
+ * X client hands the X server a window's pixels through shmget()/shmat() (MIT-SHM) and the kernel's ids
+ * are the ones a server can attach by id; sysv.c's are files, which only a server that knows where they
+ * are can map (lorie's shmat, told by XDESK_BURROW_IPC -- it asks the kernel first and falls back to the
+ * store, so either kind of host serves a client that asks that way). */
 static const uint16_t sysv[] = {
     NR_shmget, NR_shmctl, NR_shmat, NR_shmdt,
     NR_semget, NR_semctl, NR_semtimedop, NR_semop, NR_msgget, NR_msgctl, NR_msgrcv, NR_msgsnd,

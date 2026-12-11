@@ -5,8 +5,11 @@
  *
  * This is the emulation for hosts whose kernel refuses the calls; where it answers, the guest gets
  * the kernel's own objects instead and none of this runs (trap.c, kernel_sysv_ipc()).  The ids here
- * are the sandbox's alone: no process outside can attach them, which is why a kernel that provides
- * SysV IPC must be preferred -- an X client hands its X server a window's pixels that way (MIT-SHM).
+ * are files of the rootfs, and /tmp/.burrow-ipc is that directory's path on the host: a process
+ * outside the sandbox opens the same file by that path, as the same uid.  That is how a client's
+ * segment reaches an X server it hands the id to (MIT-SHM, XShmAttach): lorie's shmat() maps
+ * <rootfs>/tmp/.burrow-ipc/<id>, and is told the directory by XDESK_BURROW_IPC (lorie/shm/shmem.c).
+ * A server that cannot open it -- any other X server -- gets no shared memory from such a client.
  *
  * Shared memory segments (shmget/shmat/shmdt/shmctl): shmat() maps the file.
  *
