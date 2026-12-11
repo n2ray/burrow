@@ -12,17 +12,80 @@
 
 #include "burrow.h"
 
-/* The binding holding the resolved guest path @p (@n bytes), if any. */
-static const struct bind* binding_of(const char* p, long n) {
-    const struct bind* best = 0;
+/* -- The bindings, looked up ---------------------------------------------------- */
+
+/* cfg.binds stays in the order the bindings were made: mount(), chroot() and
+ * pivot_root() walk it, and of two bindings of one directory the later wins.
+ * These arrays hold the numbers of its bindings sorted by guest path and by
+ * host path, and a lookup is then one binary search plus the few bindings next
+ * to it, where it was a scan of all of them (4.4 ns a binding a path call --
+ * bwrap's sandboxes and the Steam Runtime bind a few hundred). Rebuilt when the
+ * bindings change: a mount() at a sandbox's start, while they are being made. */
+static uint16_t by_guest[MAX_BINDS], by_host[MAX_BINDS];
+static int index_stale = 1;
+
+/* Compares the paths @a (@an bytes) and @b (@bn bytes) as strcmp() does. */
+static int path_cmp(const char* a, long an, const char* b, long bn) {
+    long n = an < bn ? an : bn;
+    int c = memcmp(a, b, n);
+    return c != 0 ? c : an < bn ? -1 : an > bn;
+}
+
+/* @at becomes the numbers 0..bind_count-1 sorted by guest (@host: host) path:
+ * insertion sort, the array nearly sorted, as a mount() adds one. */
+static void sort_binds(uint16_t* at, int host) {
     for (int i = 0; i < cfg.bind_count; i++) {
         const struct bind* b = &cfg.binds[i];
-        long g = b->guest_length;
-        if (g <= n && memcmp(p, b->guest, g) == 0 && (p[g] == 0 || p[g] == '/') &&
-            (best == 0 || g > best->guest_length))
-            best = b;
+        const char* k = host ? b->host : b->guest;
+        long kn = host ? b->host_length : b->guest_length;
+        int j = i;
+        for (; j > 0; j--) {
+            const struct bind* o = &cfg.binds[at[j - 1]];
+            if (path_cmp(host ? o->host : o->guest, host ? o->host_length : o->guest_length, k, kn) <= 0) break;
+            at[j] = at[j - 1];
+        }
+        at[j] = (uint16_t) i;
     }
-    return best;
+}
+
+static void bind_index(void) {
+    if (!index_stale) return;
+    sort_binds(by_guest, 0);
+    sort_binds(by_host, 1);
+    index_stale = 0;
+}
+
+/* The binding whose guest (@host: host) path is the longest prefix of @p (@n
+ * bytes), up to a "/", into *@length; 0 if none. Those bindings all sort at or
+ * below @p, the longest nearest it: one binary search to the last one not above
+ * @p, then back. A binding further back shares less of @p than the one before
+ * it: once a binding shares only the leading "/" with @p, no binding left is
+ * named inside it (a binding of "/" names only "/" itself). */
+static const struct bind* binding_prefix(const char* p, long n, int host, long* length) {
+    bind_index();
+    const uint16_t* at = host ? by_host : by_guest;
+    int lo = 0, hi = cfg.bind_count;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        const struct bind* b = &cfg.binds[at[mid]];
+        if (path_cmp(host ? b->host : b->guest, host ? b->host_length : b->guest_length, p, n) <= 0) lo = mid + 1;
+        else hi = mid;
+    }
+    for (lo--; lo >= 0; lo--) {
+        const struct bind* b = &cfg.binds[at[lo]];
+        const char* k = host ? b->host : b->guest;
+        long m = host ? b->host_length : b->guest_length, c = 0;
+        while (c < m && c < n && k[c] == p[c]) c++;
+        if (c == m && (m == n || p[m] == '/')) return *length = m, b;
+        if (c < 2) break;
+    }
+    return 0;
+}
+
+/* The binding holding the resolved guest path @p (@n bytes), if any. */
+static const struct bind* binding_of(const char* p, long n) {
+    long length;
+    return binding_prefix(p, n, 0, &length);
 }
 
 /* Whether symlinks at the resolved guest path @p are guest paths: the rootfs
@@ -32,13 +95,23 @@ int guest_walked(const char* p) {
     return b == 0 || b->walked;
 }
 
-/* Whether a binding lies strictly below the guest directory @p (@n bytes). */
+/* Whether a binding lies strictly below the guest directory @p (@n bytes): the
+ * first binding not above @p names a directory in it, or none does. */
 static int binds_below(const char* p, long n) {
-    for (int i = 0; i < cfg.bind_count; i++) {
-        const struct bind* b = &cfg.binds[i];
-        if (b->guest_length > n && memcmp(b->guest, p, n) == 0 && b->guest[n] == '/') return 1;
+    bind_index();
+    int lo = 0, hi = cfg.bind_count;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        const struct bind* b = &cfg.binds[by_guest[mid]];
+        long m = b->guest_length, k = m < n ? m : n;
+        int c = memcmp(b->guest, p, k); /* against @p with a "/" added: its own children */
+        if (c == 0) c = m <= n ? -1 : (unsigned char) b->guest[n] - (unsigned char) '/';
+        if (c < 0) lo = mid + 1;
+        else hi = mid;
     }
-    return 0;
+    if (lo == cfg.bind_count) return 0;
+    const struct bind* b = &cfg.binds[by_guest[lo]];
+    return b->guest_length > n && memcmp(b->guest, p, n) == 0 && b->guest[n] == '/';
 }
 
 /* Joins @a (@an bytes) and the string @b into @to. */
@@ -63,38 +136,55 @@ static int under(const char* s, const char* prefix, long n) {
     return n > 0 && memcmp(s, prefix, n) == 0 && (s[n] == 0 || s[n] == '/');
 }
 
-/* The guest path of @host: its directory there in @guest, the rest of it in
- * @rest, null when the guest cannot see it. */
-static const char* guest_part(const char* host, const char** guest) {
-    const char* rest = 0;
-    long best = 0;
-    *guest = "";
-    if (under(host, cfg.root, cfg.root_length)) best = cfg.root_length, rest = host + best;
-    if (cfg.root_alias_length > best && under(host, cfg.root_alias, cfg.root_alias_length))
-        best = cfg.root_alias_length, rest = host + best;
-    for (int i = 0; i < cfg.bind_count; i++) {
-        const struct bind* b = &cfg.binds[i];
-        long n = b->host_length;
-        /* Of two bindings of one directory, the later: bwrap binds /oldroot/home at
-         * /newroot/home and checks that what it opens there says so. */
-        if ((n > best || (n == best && (*guest)[0] != 0)) && under(host, b->host, n)) {
-            best = n, rest = host + n, *guest = b->guest;
-        } else if (cfg.root_alias_length > 0) {
-            /* A binding of a directory of the rootfs, named by the rootfs's other path
-             * (/data/data or /data/user/0): the kernel may give either. */
-            int in_root = under(b->host, cfg.root, cfg.root_length);
-            if (!in_root && !under(b->host, cfg.root_alias, cfg.root_alias_length)) continue;
-            const char* other = in_root ? cfg.root_alias : cfg.root;
-            long from = in_root ? cfg.root_length : cfg.root_alias_length;
-            long to = in_root ? cfg.root_alias_length : cfg.root_length;
-            long tail = n - from;
-            n = to + tail;
-            if (n > best && under(host, other, to) && memcmp(host + to, b->host + from, tail) == 0 &&
-                (host[n] == 0 || host[n] == '/'))
-                best = n, rest = host + n, *guest = b->guest;
+/* The other spelling of the host path @p (@n bytes) that is under the rootfs's
+ * other name (cfg.root, cfg.root_alias), into @out: its length, 0 if it has
+ * none. A binding of a directory of the rootfs is named by either spelling
+ * (/data/data and /data/user/0 are one directory), and the kernel may give
+ * either. */
+static long second_spelling(const char* p, long n, char* out) {
+    const char* from[2] = {cfg.root, cfg.root_alias};
+    const char* to[2] = {cfg.root_alias, cfg.root};
+    long length[2] = {cfg.root_length, cfg.root_alias_length};
+    if (cfg.root_alias_length == 0) return 0;
+    for (int i = 0; i < 2; i++) {
+        long f = length[i], t = length[1 - i];
+        if (f > 0 && f <= n && under(p, from[i], f) && t + n - f < PATH_MAX) {
+            memcpy(out, to[i], t);
+            memcpy(out + t, p + f, n - f);
+            return t + n - f;
         }
     }
-    return rest;
+    return 0;
+}
+
+/* The guest path of @host: its directory there in @guest, the rest of it in
+ * @rest, null when the guest cannot see it. The longest of its ancestors that
+ * the rootfs or a binding names -- under either spelling of the rootfs -- and
+ * of two bindings of one directory, the later: bwrap binds /oldroot/home at
+ * /newroot/home and checks that what it opens there says so. */
+static const char* guest_part(const char* host, const char** guest) {
+    long n = length_of(host), best = 0, length;
+    const struct bind* found = 0, *other = 0;
+    *guest = "";
+    if (cfg.root_length > 0 && cfg.root_length <= n && under(host, cfg.root, cfg.root_length)) best = cfg.root_length;
+    if (cfg.root_alias_length > best && cfg.root_alias_length <= n && under(host, cfg.root_alias, cfg.root_alias_length))
+        best = cfg.root_alias_length;
+    const struct bind* b = binding_prefix(host, n, 1, &length);
+    if (b != 0 && length > best) best = length, found = b;
+    /* The other spelling of the whole path: a binding of the same directory named by
+     * it is one of the path's prefixes there, the same distance along. */
+    char spell[PATH_MAX];
+    long spelled = second_spelling(host, n, spell);
+    if (spelled > 0) {
+        other = binding_prefix(spell, spelled, 1, &length);
+        length -= spelled - n;
+        /* One spelling never takes the place of the other at the same length: the one named by
+         * the path itself does. */
+        if (other != 0 && length > best) best = length, found = other;
+    }
+    if (best == 0) return 0;
+    if (found != 0) *guest = found->guest;
+    return host + best;
 }
 
 int guest_sees(const char* host) {
@@ -598,7 +688,11 @@ void paths_changed(void) {
     else __atomic_add_fetch(&own_generation, 1, __ATOMIC_RELEASE);
 }
 
-void bindings_changed(void) { paths_changed(); }
+void bindings_changed(void) {
+    index_stale = 1;
+    bind_index();
+    paths_changed();
+}
 
 /* The generation, taken before the walk: an entry it proves is written with it, so that a change
  * made meanwhile by another process or thread leaves it not current. */
