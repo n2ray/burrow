@@ -300,6 +300,28 @@ int proc_file(const char* host) {
 
 #define MEMFD_PREFIX "burrow-proc-" /* then the file's index */
 
+/* The made-up files this process has open, by (dev, ino) and which file it is: a descriptor's
+ * rewind asks which, and it is one fstat() where it was a readlinkat() of the descriptor and the
+ * parsing of its name -- on every lseek(fd, 0, SEEK_SET) of every file in the system. A ring: a
+ * file still open after 64 newer ones is not made again on a rewind (it was always made again). */
+#define OPEN_COPIES 64
+static struct open_copy {
+    uint64_t dev, ino;
+    int which;
+} open_copies[OPEN_COPIES];
+static unsigned open_copy_next;
+
+/* Remembers that @fd is the made-up file @which. */
+static void remember_open(long fd, int which) {
+    struct kstat st;
+    if (sys(NR_fstat, fd, &st, 0, 0) < 0) return;
+    struct open_copy* c = &open_copies[__atomic_fetch_add(&open_copy_next, 1, __ATOMIC_RELAXED) % OPEN_COPIES];
+    __atomic_store_n(&c->ino, 0, __ATOMIC_RELEASE);
+    c->dev = st.dev;
+    c->which = which;
+    __atomic_store_n(&c->ino, st.ino, __ATOMIC_RELEASE);
+}
+
 static void write_file(long fd, int which) {
     char buf[2048];
     struct text t = {buf, buf + sizeof(buf)};
@@ -314,6 +336,7 @@ long proc_open(int which, long flags) {
     format_unsigned(append(name, MEMFD_PREFIX), (unsigned long) which);
     long fd = sys(NR_memfd_create, name, (flags & O_CLOEXEC) ? MFD_CLOEXEC : 0, 0, 0);
     if (fd < 0) return fd;
+    remember_open(fd, which);
     write_file(fd, which);
     return fd;
 }
@@ -321,12 +344,17 @@ long proc_open(int which, long flags) {
 /* Programs that keep /proc/stat open (top, ksystemstats) read it again from
  * the start: the content of a made-up file is made again then. */
 void proc_rewind(long fd) {
-    char target[64];
-    if (fd_path(fd, target, sizeof(target)) <= 0) return;
-    if (!starts_with(target, "/memfd:" MEMFD_PREFIX)) return;
-    const char* p = target + 7 + sizeof(MEMFD_PREFIX) - 1;
-    unsigned long which = parse_unsigned(&p);
-    if (which < sizeof(files) / sizeof(*files)) write_file(fd, (int) which);
+    struct kstat st;
+    if (sys(NR_fstat, fd, &st, 0, 0) < 0) return;
+    for (int i = 0; i < OPEN_COPIES; i++) {
+        struct open_copy* c = &open_copies[i];
+        uint64_t ino = __atomic_load_n(&c->ino, __ATOMIC_ACQUIRE);
+        if (ino == 0 || ino != st.ino || c->dev != st.dev) continue;
+        int which = c->which;
+        if (__atomic_load_n(&c->ino, __ATOMIC_ACQUIRE) != ino) continue;
+        if (which >= 0 && which < (int) (sizeof(files) / sizeof(*files))) write_file(fd, which);
+        return;
+    }
 }
 
 /* An unnamed file to write a rewritten /proc file in: in the rootfs' /tmp,

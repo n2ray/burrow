@@ -251,19 +251,44 @@ long video_dev_open(long flags) {
 }
 
 /*
+ * Whether @fd lists one of the two directories the guest's /dev is: the one /dev is bound to (the
+ * phone's own) and the rootfs's own, which video_dev_open() hands out where Android refuses the app
+ * the phone's. Both are learned once, by their inode; a descriptor's is then its own, which is one
+ * fstat(). It used to be the descriptor's path - a readlinkat() and a walk of the bindings, on every
+ * getdents64() call of the system. A directory bound at another guest path is /dev's too, by inode.
+ */
+static int dev_listing(long fd) {
+    static uint64_t dev[2], ino[2];
+    static int known; /* bit 0: the one /dev is bound to, bit 1: the rootfs's own */
+    char host[PATH_MAX];
+    struct kstat st;
+    int seen = __atomic_load_n(&known, __ATOMIC_ACQUIRE);
+    if (!(seen & 1) && to_host("/dev", 1, host, 0) == 0 && sys(NR_newfstatat, AT_FDCWD, host, &st, 0) == 0)
+        dev[0] = st.dev, ino[0] = st.ino, __atomic_store_n(&known, seen | 1, __ATOMIC_RELEASE);
+    seen = __atomic_load_n(&known, __ATOMIC_ACQUIRE);
+    if (!(seen & 2) && cfg.root_length + 5 < (long) sizeof host) {
+        memcpy(host, cfg.root, cfg.root_length);
+        memcpy(host + cfg.root_length, "/dev", 5);
+        if (sys(NR_newfstatat, AT_FDCWD, host, &st, 0) == 0) dev[1] = st.dev, ino[1] = st.ino, __atomic_store_n(&known, seen | 2, __ATOMIC_RELEASE);
+    }
+    if (sys(NR_fstat, fd, &st, 0, 0) != 0) return 0;
+    seen = __atomic_load_n(&known, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < 2; i++)
+        if ((seen & (1 << i)) && st.dev == dev[i] && st.ino == ino[i]) return 1;
+    return 0;
+}
+
+/*
  * getdents64() of /dev: the nodes, after the kernel's own entries. Chrome finds the phone's cameras by reading
  * /dev (media/capture/video/linux). A listing's first batch always starts with ".", which is how a new listing of
  * /dev - a new opendir(), perhaps on the descriptor of the one just closed - is told apart from a later batch of
  * the same one. @size: the batch the kernel wrote into @buf; the answer is that, more with the nodes, or 0 when
  * this is another directory or the nodes have been added. Android's /dev cannot be read at all, so a listing of it
- * is of the rootfs's own (empty) /dev - video_dev_open() - and both are /dev to the guest: the descriptor's host
- * path says which.
+ * is of the rootfs's own (empty) /dev - video_dev_open() - and both are /dev to the guest: dev_listing() says which.
  */
 long video_dirents(long fd, char* buf, long capacity, long size) {
     static uint8_t added[512]; /* by descriptor: this listing of /dev has had the nodes */
-    char host[PATH_MAX], guest[PATH_MAX];
-    if (fd < 0 || fd >= (long) sizeof added || fd_path(fd, host, sizeof host) <= 0) return size;
-    if (host_to_guest(host, guest, sizeof guest) < 0 || !video_dev(guest)) return size;
+    if (fd < 0 || fd >= (long) sizeof added || !dev_listing(fd)) return size;
     if (size > 0) {
         if (((struct dirent64*) buf)->name[0] == '.') added[fd] = 0; /* a new listing */
         return size;
