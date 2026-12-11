@@ -58,10 +58,11 @@ ok(semctl($s, 0, IPC_RMID, 0), "IPC_RMID");
 waitpid $pid, 0;
 ok($? >> 8 == 0, "waiter got EIDRM (exit " . ($? >> 8) . ")");
 ok(!defined semctl($s, 0, GETVAL, 0), "removed set gone");
-# keyed
-my $k = 0x5eed;
+# keyed: the kernel assigns the id and the key is how a second caller finds it again; a fixed key
+# would collide with another process's object on a shared host, so it is derived from the clock.
+my $k = ((time() & 0x7fffffff) ^ ($$ << 8)) || 1;
 my $a = semget($k, 1, IPC_CREAT | 0600);
-ok(defined $a && $a == $k, "keyed id = key");
+ok(defined $a && $a >= 0, "keyed get returns an id");
 ok(!defined semget($k, 1, IPC_CREAT | IPC_EXCL | 0600) && $! == EEXIST, "IPC_EXCL: EEXIST");
 ok(semget($k, 0, 0) == $a, "find by key");
 ok(!defined semget($k, 5, 0), "more sems than the set: EINVAL");

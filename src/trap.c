@@ -28,8 +28,7 @@ static const uint16_t trapped[] = {
     NR_accept4,
     NR_capget, NR_capset,
     NR_execve, NR_renameat2, NR_execveat, NR_statx, NR_openat2, NR_faccessat2, NR_fchmodat2, NR_sendmsg,
-    NR_getsockname, NR_getpeername, NR_shmget, NR_shmctl, NR_shmat, NR_shmdt, NR_chroot,
-    NR_semget, NR_semctl, NR_semtimedop, NR_semop, NR_msgget, NR_msgctl, NR_msgrcv, NR_msgsnd,
+    NR_getsockname, NR_getpeername, NR_chroot,
     NR_kcmp,
     /* /dev/shm: the calls that size shared memory, which the cap must not let grow past (shm.c). Not the
      * write path: a write() traps for no reason there, and a program that writes its way past the cap
@@ -50,6 +49,26 @@ static const uint16_t trapped[] = {
  * set/get_robust_list are here for the ledger too, but they are answered in every mode: Android's app policy
  * traps them anyway, so foreign() below takes them when --robust is off. */
 static const uint16_t robust_only[] = {NR_munmap, 216 /* mremap */, NR_set_robust_list, NR_get_robust_list};
+
+/* SysV IPC (semaphores, message queues, shared memory; sysv.c).  Trapped only where the kernel refuses
+ * them -- Android's app policy.  Where the kernel provides them, the objects must be the kernel's own:
+ * an X client hands the X server a window's pixels through shmget()/shmat() (MIT-SHM) and the server
+ * attaches that segment by id from outside the sandbox, which no id of sysv.c's (a file of the rootfs)
+ * can answer.  Every client then falls back to sending whole images over the socket -- WeChat paints a
+ * placeholder where its login QR should be, because the picture only arrives through shared memory. */
+static const uint16_t sysv[] = {
+    NR_shmget, NR_shmctl, NR_shmat, NR_shmdt,
+    NR_semget, NR_semctl, NR_semtimedop, NR_semop, NR_msgget, NR_msgctl, NR_msgrcv, NR_msgsnd,
+};
+
+/* Whether the kernel answers SysV IPC: one segment, made and removed.  On the phone it is the app's
+ * SELinux domain that refuses, and what the errno is does not matter -- any failure means emulate. */
+static int kernel_sysv_ipc(void) {
+    long id = sys(NR_shmget, 0 /* IPC_PRIVATE */, 4096, 01000 /* IPC_CREAT */ | 0600, 0);
+    if (id < 0) return 0;
+    sys(NR_shmctl, id, 0 /* IPC_RMID */, 0, 0);
+    return 1;
+}
 
 struct sock_filter {
     uint16_t code;
@@ -93,11 +112,13 @@ long install_filter(void) {
     static const uint16_t conditional[] = {NR_ioctl, NR_ppoll, NR_epoll_pwait, NR_epoll_pwait2, NR_pselect6,
                                            NR_lseek, NR_getsockopt, NR_socket, NR_prctl, NR_clone,
                                            NR_mprotect, NR_sendto, NR_recvfrom, NR_mmap /* last: only with --robust */};
-    enum { N_COND = sizeof(conditional) / sizeof(*conditional), N_MAX = N_TRAPPED + N_ROBUST };
+    enum { N_SYSV = sizeof(sysv) / sizeof(*sysv), N_COND = sizeof(conditional) / sizeof(*conditional),
+           N_MAX = N_TRAPPED + N_SYSV + N_ROBUST };
     _Static_assert(N_COND + N_MAX < 255, "jt is 8 bit");
     uint16_t trapping[N_MAX];
     unsigned n_trap = N_TRAPPED, n_cond = N_COND;
     memcpy(trapping, trapped, sizeof trapped);
+    if (!kernel_sysv_ipc()) memcpy(trapping + n_trap, sysv, sizeof sysv), n_trap += N_SYSV;
     if (cfg.robust) memcpy(trapping + n_trap, robust_only, sizeof robust_only), n_trap += N_ROBUST;
     else n_cond--;
     unsigned n_watched = n_cond + n_trap;

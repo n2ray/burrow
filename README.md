@@ -96,8 +96,11 @@ costs compare directly, the others give the order of magnitude.
   grows (`shm_open` + `ftruncate` + `mmap`); what the directory holds (the sizes of its files) is
   summed as each asks. Not weighed: `write()` into a file there. Nothing on the write path traps, so a
   program that writes its way past the cap fills the disk as it could through its home directory.
-- SysV shared memory, semaphores and message queues, as files in the rootfs's
-  `/tmp/.burrow-ipc` (`fakeroot-sysv` works).
+- SysV shared memory, semaphores and message queues: the kernel's own where it provides them (a
+  desktop, a plain Linux rootfs); where the app's policy refuses them, as on Android, they are
+  files in the rootfs's `/tmp/.burrow-ipc` (`fakeroot-sysv` works). The emulation's ids are the
+  sandbox's alone, which no process outside can attach: an X client could not give its X server a
+  window's pixels (MIT-SHM), and drew without shared memory.
 - On Android: the files of `/proc` SELinux refuses to apps, made up
   (`/proc/version`, `/proc/stat`, `/proc/uptime`...); `/proc/self/fd/N` is
   left to the kernel, which reopens a pipe or a file but refuses a memfd
