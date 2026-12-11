@@ -1,4 +1,5 @@
 # Unix sockets: guest paths in bind, connect and the socket names.
+import ctypes
 import os
 import shutil
 import socket
@@ -6,6 +7,7 @@ import stat
 import struct
 import sys
 import tempfile
+import threading
 
 fails = 0
 
@@ -106,5 +108,55 @@ while not done:
 ok(addresses > 0, "RTM_GETADDR dump with padding after the message")
 nl.close()
 os.chdir("/")
+
+# A directory bound at two places has two guest names there, and the name a descriptor of
+# it says is the one it was opened by (path.c's notes, which a mount of the guest's writes).
+# Threads read it while another mounts: a name read while it is written is one of the two
+# whole names, never a mix of them.
+libc = ctypes.CDLL(None, use_errno=True)
+try:
+    libc.unshare(0x00020000)  # CLONE_NEWNS: a session that mounts, whose mounts' names are noted
+except (AttributeError, OSError) as e:
+    ok(False, "unshare, so that a mount's names are noted: %r" % (e,))
+MS_BIND = 4096
+os.makedirs(d + "/src")
+long_name, short_name = d + "/mount-long-name", d + "/m"
+for name in (long_name, short_name):
+    os.makedirs(name)
+    if libc.mount((d + "/src").encode(), name.encode(), None, MS_BIND, None) != 0:
+        ok(False, "mount --bind on a directory with two names")
+        break
+else:
+    names = (long_name, short_name)
+    seen, stop = [], []
+
+    def mount_name():
+        fd = os.open(long_name, os.O_PATH | os.O_DIRECTORY)
+        try:
+            return os.readlink("/proc/self/fd/%d" % fd)
+        finally:
+            os.close(fd)
+
+    def churn():
+        while not stop:
+            for name in names:
+                os.close(os.open(name, os.O_PATH | os.O_DIRECTORY))
+
+    def read():
+        for _ in range(200):
+            seen.append(mount_name())
+
+    threading.Thread(target=churn, daemon=True).start()
+    readers = [threading.Thread(target=read) for _ in range(8)]
+    for t in readers:
+        t.start()
+    for t in readers:
+        t.join()
+    stop.append(1)
+    wrong = sorted({n for n in seen if n not in names})
+    ok(not wrong, "a mount's name read while it is written: %d reads, %s" % (len(seen), wrong[:3] or "all whole"))
+    for name in names:
+        libc.umount2(name.encode(), 0)  # or the tree below is walked through both of them
+
 shutil.rmtree(d)
 sys.exit(1 if fails else 0)

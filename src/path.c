@@ -195,27 +195,52 @@ int guest_sees(const char* host) {
 /* One directory bound at two places has two guest paths, and the host path of
  * an open file does not tell which it was opened by. The process that makes
  * such mounts is told the one it last used: bwrap 0.13 opens /oldroot/home
- * and /newroot/home, the same directory, and checks what each fd says. */
+ * and /newroot/home, the same directory, and checks what each fd says.
+ *
+ * Written by one thread while any reads (getsockname() of a bound socket), so an
+ * entry's seq is odd while it is written and a reader that sees it change
+ * ignores what it read, as the path caches do: this is the one shared state here
+ * whose torn read would be a wrong answer, not a slow one. */
 #define NOTES 16
-static struct {
+struct note {
+    uint32_t seq, length; /* seq: odd while written; length: of the host path */
     char host[512], guest[512];
-} notes[NOTES];
+};
+static struct note notes[NOTES];
 static unsigned noted;
 
 void note_path(const char* host, const char* guest) {
     long h = length_of(host), g = length_of(guest);
     if (h >= (long) sizeof(notes->host) || g >= (long) sizeof(notes->guest)) return;
-    unsigned at = noted % NOTES;
-    for (unsigned i = 0; i < NOTES && i < noted; i++)
+    unsigned count = __atomic_load_n(&noted, __ATOMIC_RELAXED);
+    unsigned at = count % NOTES;
+    for (unsigned i = 0; i < NOTES && i < count; i++)
         if (same(notes[i].host, host)) at = i;
-    if (at == noted % NOTES) noted++;
-    memcpy(notes[at].host, host, h + 1);
-    memcpy(notes[at].guest, guest, g + 1);
+    struct note* e = &notes[at];
+    uint32_t s = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
+    /* Another thread writing it: its note stays, this one is dropped (a mount
+     * of one directory is no news that /proc/self/fd's of it must be told twice). */
+    if ((s & 1) || !__atomic_compare_exchange_n(&e->seq, &s, s + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    e->length = (uint32_t) h;
+    memcpy(e->guest, guest, g + 1);
+    memcpy(e->host, host, h + 1);
+    __atomic_store_n(&e->seq, s + 2, __ATOMIC_RELEASE);
+    if (at == count % NOTES) __atomic_store_n(&noted, count + 1, __ATOMIC_RELEASE);
 }
 
 long host_to_guest(const char* host, char* out, long size) {
-    for (unsigned i = 0; i < NOTES && i < noted; i++)
-        if (same(notes[i].host, host)) return copy(out, size, notes[i].guest);
+    long h = length_of(host);
+    unsigned count = __atomic_load_n(&noted, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < NOTES && i < count; i++) {
+        struct note* e = &notes[i];
+        for (long r = 0;;) {
+            uint32_t s = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+            if (s & 1 || e->length != (uint32_t) h || memcmp(e->host, host, h) != 0) break;
+            r = copy(out, size, e->guest);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&e->seq, __ATOMIC_RELAXED) == s) return r;
+        }
+    }
     const char* guest;
     const char* rest = guest_part(host, &guest);
     if (rest == 0) return copy(out, size, host);
