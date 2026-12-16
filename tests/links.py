@@ -1,5 +1,6 @@
 # Hard links across directories, removed in any order: nothing is left, and no listing shows what they are kept in.
 # Run once in a temporary directory of the rootfs and once in the home (a bound directory, where there is one).
+import ctypes
 import errno
 import os
 import shutil
@@ -51,9 +52,102 @@ def link_errors(d, where):
     os.unlink(peer)
 
 
+def denied_changes(d, where):
+    # Permission can be refused after the destination checks succeeded.
+    # The failed link or unlink must leave the original inode and names.
+    locked, src = d + "/locked", d + "/source"
+    peer, new = locked + "/peer", locked + "/new"
+    os.mkdir(locked)
+    with open(src, "w") as stream:
+        stream.write("original")
+    ino = os.stat(src).st_ino
+    for count in (1, 2):
+        if count == 2:
+            os.link(src, peer)
+        os.chmod(locked, 0o555)
+        pid = os.fork()
+        if not pid:
+            if os.getuid() == 0:
+                os.setuid(1000)
+            if os.access(locked, os.W_OK):  # a host running the tests as real root
+                os._exit(0)
+            if not failed_link(src, new, errno.EACCES):
+                os._exit(1)
+            if count == 2:
+                try:
+                    os.unlink(peer)
+                except OSError as e:
+                    os._exit(0 if e.errno == errno.EACCES else 1)
+                os._exit(1)
+            os._exit(0)
+        status = os.waitpid(pid, 0)[1]
+        os.chmod(locked, 0o755)
+        ok(status == 0 and not os.path.lexists(new) and os.stat(src).st_ino == ino and
+           os.stat(src).st_nlink == count and open(src).read() == "original" and
+           (count == 1 or os.path.samefile(src, peer)),
+           where + ": a denied change preserves %d name(s)" % count)
+    os.unlink(peer)
+    os.unlink(src)
+    os.rmdir(locked)
+
+
+def descriptor_links(d, where):
+    # Check all three descriptor interfaces. glibc's fstat can itself
+    # use newfstatat; spell out both layouts for Burrow's arm64 guest.
+    libc = ctypes.CDLL(None, use_errno=True)
+    buf = ctypes.create_string_buffer(256)
+
+    def counts(fd, n):
+        return (os.fstat(fd).st_nlink == n and
+                libc.fstatat(fd, b"", buf, 0x1000) == 0 and ctypes.c_uint32.from_buffer(buf, 20).value == n and
+                libc.statx(fd, b"", 0x1000, 4, buf) == 0 and ctypes.c_uint32.from_buffer(buf, 16).value == n)
+
+    src, dst, alias, third = (d + "/" + s for s in ("orig", "linked", "alias", "third"))
+    with open(src, "w") as stream:
+        fd = stream.fileno()
+        assert counts(fd, 1)
+        os.link(src, dst)
+        os.symlink("linked", alias)
+        other = os.open(dst, os.O_PATH | os.O_NOFOLLOW)
+        try:
+            ok(counts(fd, 2) and counts(other, 2) and os.stat(alias).st_nlink == 2 and
+               os.lstat(alias).st_nlink == 1 and
+               libc.statx(-100, os.fsencode(alias), 0, 4, buf) == 0 and
+               ctypes.c_uint32.from_buffer(buf, 16).value == 2,
+               where + ": descriptors and symlinks see the same link count as the file")
+            entries = [e for e in os.scandir(d) if e.name in ("orig", "linked")]
+            ok(len(entries) == 2 and all(e.inode() == os.fstat(fd).st_ino for e in entries),
+               where + ": readdir and fstat agree on the inode")
+            ok(libc.linkat(-100, os.fsencode(src), -100, os.fsencode(third), 1) == -1 and
+               ctypes.get_errno() == errno.EINVAL and not os.path.lexists(third) and
+               libc.unlinkat(-100, os.fsencode(dst), 1) == -1 and ctypes.get_errno() == errno.EINVAL and
+               os.path.samefile(src, dst) and counts(fd, 2),
+               where + ": invalid flags leave both names and the count intact")
+            # The child can change a cached count without changing ctime.
+            pid = os.fork()
+            if not pid:
+                try:
+                    os.link(dst, third)
+                except OSError:
+                    os._exit(1)
+                os._exit(0)
+            assert os.waitpid(pid, 0)[1] == 0
+            ok(counts(fd, 3) and counts(other, 3), where + ": another process added a name")
+            os.unlink(third)
+            os.unlink(alias)
+            os.unlink(dst)
+            ok(counts(fd, 1) and counts(other, 1), where + ": the surviving inode is a plain file again")
+            os.unlink(src)
+            ok(counts(fd, 0), where + ": an open but unlinked file has no names")
+        finally:
+            os.close(other)
+
+
 def tree(root, where):
     d = tempfile.mkdtemp(prefix="burrow-links.", dir=root)
     link_errors(d, where)
+    denied_changes(d, where)
+    descriptor_links(d, where)
     n = 300
     for sub in ("src", "b", "c"):
         os.mkdir(d + "/" + sub)

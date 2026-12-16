@@ -1,4 +1,5 @@
 # Exec: programs, scripts and symlinks to them, as the guest names them.
+import ctypes
 import errno
 import os
 import shutil
@@ -51,6 +52,59 @@ os.chmod(d + "/script2", 0o755)
 ok(run(d + "/script2", "py") == "py\n", "a script through env")
 os.symlink("/bin/echo", d + "/echo")
 ok(run(d + "/echo", "link") == "link\n", "a symlink to a program")
+os.mkdir(d + "/folder\x1f")
+ok(run(d + "/folder\x1f/../echo", "sep") == "sep\n", "a separator in the unresolved exec name")
+
+# One ELF, two hard links and a symlink. The applet is selected by the
+# original exec name, while /proc/self/exe identifies the last hard link.
+shutil.copyfile(os.path.realpath(sys.executable), d + "/binary")
+os.chmod(d + "/binary", 0o755)
+os.link(d + "/binary", d + "/applet")
+os.symlink("applet", d + "/invoke")
+probe = """
+import ctypes, os
+libc = ctypes.CDLL(None)
+libc.getauxval.restype = ctypes.c_char_p
+print(os.fsdecode(libc.getauxval(31)), os.readlink('/proc/self/exe'))
+"""
+ok(run("other-argv0", "-c", probe, executable="./invoke", cwd=d) == "./invoke " + d + "/applet\n",
+   "AT_EXECFN before link resolution, exe after it, independent of argv[0]")
+
+libc = ctypes.CDLL(None, use_errno=True)
+libc.getauxval.restype = ctypes.c_ulong
+with open("/proc/self/auxv", "rb") as f:
+    vector = f.read()
+fields = dict(struct.iter_unpack("QQ", vector))
+ok(vector[-16:] == bytes(16) and all(fields[k] == libc.getauxval(k) for k in (3, 4, 5, 7, 9, 11, 12, 13, 14, 31))
+   and [fields[k] for k in (11, 12, 13, 14)] == [os.getuid(), os.geteuid(), os.getgid(), os.getegid()],
+   "proc auxv describes the guest image and credentials")
+for who in ("thread-self", str(os.getpid()), "self/task/%d" % os.getpid()):
+    with open("/proc/%s/auxv" % who, "rb") as f:
+        ok(f.read() == vector and os.readlink("/proc/%s/exe" % who) == os.readlink("/proc/self/exe"),
+           "same image via /proc/" + who)
+ok(error_of(lambda: os.open("/proc/self/auxv", os.O_DIRECTORY)) == errno.ENOTDIR,
+   "auxv open checks O_DIRECTORY")
+pr = 0x41555856  # PR_GET_AUXV
+buf = ctypes.create_string_buffer(1024)
+size = libc.prctl(pr, buf, len(buf), 0, 0)
+if size < 0 and ctypes.get_errno() == errno.EINVAL:
+    print("note kernel has no PR_GET_AUXV")
+else:
+    ok(size >= len(vector) and buf.raw[:len(vector)] == vector, "PR_GET_AUXV matches the guest stack")
+    short = ctypes.create_string_buffer(16)
+    ok(libc.prctl(pr, short, 13, 0, 0) == size and short.raw == vector[:13] + bytes(3),
+       "PR_GET_AUXV truncates at the requested byte and returns the full size")
+    ok(libc.prctl(pr, None, 1, 0, 0) == -1 and ctypes.get_errno() == errno.EFAULT, "PR_GET_AUXV checks the buffer")
+
+fd = os.open("/", os.O_PATH | os.O_DIRECTORY)
+pid = harness.fork()
+if pid == 0:
+    argv = (ctypes.c_char_p * 2)(b"true", None)
+    env = (ctypes.c_char_p * 1)(None)
+    libc.syscall(281, fd, b"./" * 2040 + b"usr/bin/true", argv, env, 0)  # execveat
+    os._exit(1)
+ok(os.waitpid(pid, 0)[1] == 0, "execveat's /dev/fd prefix can take AT_EXECFN past PATH_MAX")
+os.close(fd)
 ok(run("./script", "rel", cwd=d) == "./script rel\n", "a relative path")
 ok(run("sh", "-c", 'echo "$0"', "name") == "name\n", "argv[0]")
 

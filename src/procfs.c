@@ -430,6 +430,29 @@ long proc_copy_target(const char* host, char* out) {
     return -1;
 }
 
+/* Keep the kernel's access checks and the fd link, but report the same
+ * image as getauxval() and PR_GET_AUXV, up through AT_NULL. */
+long proc_auxv_open(const char* host, long flags) {
+    if ((flags & 3) != O_RDONLY) return -EACCES;
+    long in = sys(NR_openat, AT_FDCWD, host, flags | O_CLOEXEC, 0);
+    if (in < 0) return in;
+    long fd = scratch("auxv", flags);
+    if (fd >= 0) {
+        size_t bytes;
+        const void* auxv = guest_auxv(&bytes);
+        long n = sys(NR_write, fd, auxv, bytes, 0);
+        if (n != (long) bytes) {
+            sys(NR_close, fd, 0, 0, 0);
+            fd = n < 0 ? n : -EIO;
+        } else {
+            remember_copy(fd, in);
+            fd = read_only(fd, flags);
+        }
+    }
+    sys(NR_close, in, 0, 0, 0);
+    return fd;
+}
+
 /* /proc/<pid>/maps names the rootfs' files by their host paths: their guest
  * paths instead (VLC finds its plugins from libvlccore's, gdb its libraries). */
 int proc_maps(const char* host) {
@@ -796,21 +819,18 @@ long proc_mounts_open(const char* host, long flags) {
     return o.fd < 0 ? o.fd : read_only(o.fd, flags);
 }
 
-/* /proc/<pid>/status has the app's uid and gid: the guest's instead, as
- * fake_owner() shows files (ps's user, "own processes" of system monitors). */
+/* /proc/<pid>/status has the app's credentials: the guest process's instead. */
 int proc_status(const char* host) {
     long n = length_of(host);
     return n > 13 && starts_with(host, "/proc/") && same(host + n - 7, "/status");
 }
 
 /* "Uid:" or "Gid:" and its real, effective, saved and file system ids, @base RUID or RGID. */
-static void ids_line(struct text* t, const char** p, int base, uint32_t real) {
+static void ids_line(struct text* t, const uint32_t* ids, int base) {
     put(t, base == RUID ? "Uid:" : "Gid:");
     for (int i = 0; i < 4; i++) {
-        while (**p == '\t' || **p == ' ') (*p)++;
-        unsigned long v = parse_unsigned(p);
         put(t, "\t");
-        put_number(t, v == real ? __atomic_load_n(&cfg.ids[base + i], __ATOMIC_RELAXED) : v);
+        put_number(t, ids[base + i]);
     }
 }
 
@@ -827,23 +847,35 @@ long proc_status_open(const char* host, long flags) {
     if ((flags & 3) != O_RDONLY) return -EACCES;
     long in = sys(NR_openat, AT_FDCWD, host, O_RDONLY | O_CLOEXEC, 0);
     if (in < 0) return in;
-    char raw[8192], out[8192 + 64];
+    char raw[8192], out[sizeof(raw) + 80 + MAX_GROUPS * 11];
     long n = 0, r;
     while (n < (long) sizeof(raw) - 1 && (r = sys(NR_read, in, raw + n, sizeof(raw) - 1 - n, 0)) > 0) n += r;
     raw[n] = 0;
     struct text t = {out, out + sizeof(out)};
+    struct status_credentials cred;
+    int known = 0;
     for (const char* p = raw; *p;) {
-        if (starts_with(p, "Uid:") || starts_with(p, "Gid:")) {
-            int base = *p == 'U' ? RUID : RGID;
-            p += 4;
-            ids_line(&t, &p, base, base == RUID ? cfg.real_uid : cfg.real_gid);
+        if (starts_with(p, "Tgid:")) {
+            /* The same process can be named by self, thread-self or a task's tid. */
+            const char* number = p + 5;
+            while (*number == '\t' || *number == ' ') number++;
+            known = status_credentials((long) parse_unsigned(&number), &cred);
+        } else if (known && (starts_with(p, "Uid:") || starts_with(p, "Gid:"))) {
+            ids_line(&t, cred.ids, *p == 'U' ? RUID : RGID);
             while (*p && *p != '\n') p++;
-        } else if (starts_with(p, "Cap")) {
+        } else if (known && starts_with(p, "Groups:")) {
+            put(&t, "Groups:\t");
+            for (int i = 0; i < cred.group_count; i++) {
+                put_number(&t, cred.groups[i]);
+                put(&t, " ");
+            }
+            while (*p && *p != '\n') p++;
+        } else if (known && starts_with(p, "Cap")) {
             /* CapInh, CapPrm, CapEff, CapBnd, CapAmb: the guest's sets, from the model in
              * trap.c (a program that reads CapEff to know whether it is root reads its own). */
-            uint64_t set = p[3] == 'I' ? __atomic_load_n(&cfg.caps[CAP_INHERITABLE], __ATOMIC_RELAXED)
-                         : p[3] == 'P' ? __atomic_load_n(&cfg.caps[CAP_PERMITTED], __ATOMIC_RELAXED)
-                         : p[3] == 'E' ? __atomic_load_n(&cfg.caps[CAP_EFFECTIVE], __ATOMIC_RELAXED)
+            uint64_t set = p[3] == 'I' ? cred.caps[CAP_INHERITABLE]
+                         : p[3] == 'P' ? cred.caps[CAP_PERMITTED]
+                         : p[3] == 'E' ? cred.caps[CAP_EFFECTIVE]
                          : p[3] == 'B' ? CAP_ALL : 0 /* CapAmb */;
             cap_line(&t, p, set);
             while (*p && *p != '\n') p++;

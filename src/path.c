@@ -724,6 +724,13 @@ static uint32_t generation_now(void) {
                         : __atomic_load_n(&own_generation, __ATOMIC_ACQUIRE);
 }
 
+/* A count changed by a rename can have the very same ctime. The generation
+ * has to be shared even where openat2 handled the path without the cache. */
+uint64_t path_stamp(void) {
+    path_cache_ready();
+    return changes ? __atomic_load_n(changes, __ATOMIC_ACQUIRE) + 1 : 0;
+}
+
 /* Writes @generation and @level into @e if it is still the entry @s. */
 static void path_restamp(struct path_entry* e, uint32_t s, uint32_t generation, int level) {
     uint32_t was = s;
@@ -984,6 +991,10 @@ static long walk(const char* path, int follow, char* host, char* out, int leaf) 
             long lk = n; /* the symlink's own length in path, if it is the first */
             int lexical = links == 1 && memcmp(path, out, lk) == 0;
             target[t] = 0;
+            /* The last hard link is itself the resolved guest name. Only
+             * the host path should name its backing file. In particular,
+             * uutils compares /proc/self/exe with the requested applet. */
+            if (last && !slash && l2s_resolve_target(target, t, host)) return 0;
             long u = unhost(target, t);
             if (u == t && l2s_target(target)) {
                 /* A faked hard link made under another root (a walked binding
@@ -1056,8 +1067,26 @@ static long walk(const char* path, int follow, char* host, char* out, int leaf) 
     return 0;
 }
 
-static int is_self_exe(const char* p) {
-    return same(p, "/proc/self/exe") || same(p, "/proc/thread-self/exe");
+int proc_self_file(const char* p, const char* leaf) {
+    if (!starts_with(p, "/proc/")) return 0;
+    p += 6;
+    if (starts_with(p, "thread-self/")) return same(p + 11, leaf);
+    if (starts_with(p, "self/")) {
+        p += 4;
+    } else {
+        if (*p < '1' || *p > '9') return 0;
+        unsigned long pid = parse_unsigned(&p);
+        if (!same(p, leaf) && !starts_with(p, "/task/")) return 0;
+        if (pid != (unsigned long) sys(NR_getpid, 0, 0, 0, 0) &&
+            pid != (unsigned long) sys(NR_gettid, 0, 0, 0, 0)) return 0;
+    }
+    if (same(p, leaf)) return 1;
+    if (!starts_with(p, "/task/")) return 0;
+    p += 6;
+    if (*p < '1' || *p > '9') return 0;
+    unsigned long tid = parse_unsigned(&p);
+    return same(p, leaf) && (tid == (unsigned long) sys(NR_gettid, 0, 0, 0, 0) ||
+                             tid == (unsigned long) sys(NR_getpid, 0, 0, 0, 0));
 }
 
 /* The rest of @p after /proc/<pid>/root (self and thread-self too), "" if
@@ -1258,7 +1287,7 @@ long to_host(const char* guest, int follow, char* host, char* resolved) {
         memcpy(from_root + n, rest[0] ? rest : "/", length_of(rest[0] ? rest : "/") + 1);
         return to_host(from_root, follow, host, resolved);
     }
-    if (is_self_exe(guest) && follow) {
+    if (follow && proc_self_file(guest, "/exe")) {
         long r = copy(host, PATH_MAX, cfg.host_exe);
         if (r >= 0) r = copy(resolved, PATH_MAX, cfg.exe);
         return r < 0 ? r : 0;

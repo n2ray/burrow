@@ -6,6 +6,7 @@ import errno
 import os
 import subprocess
 import sys
+import tempfile
 
 from lib import harness
 
@@ -198,6 +199,26 @@ def no_root(check):
 
 
 in_child(no_root)
+
+def read_search(check):
+    with tempfile.TemporaryDirectory() as d:
+        path = d + "/mode-000"
+        with open(path, "w") as f:
+            f.write("data")
+        os.chmod(path, 0)
+        os.chmod(d, 0o555)
+        set_caps(1 << 2, CAP_ALL, 0)  # CAP_DAC_READ_SEARCH
+        read = error_of(lambda: os.close(os.open(path, os.O_RDONLY)))
+        write = error_of(lambda: os.close(os.open(path, os.O_WRONLY)))
+        create = error_of(lambda: os.mkdir(d + "/new"))
+        check(read == 0 and os.access(path, os.R_OK, effective_ids=True), "DAC_READ_SEARCH allows a read")
+        check(write == errno.EACCES and not os.access(path, os.W_OK, effective_ids=True),
+              "DAC_READ_SEARCH alone does not grant writes")
+        check(create == errno.EACCES, "DAC_READ_SEARCH alone does not unlock a directory for creation")
+        os.chmod(d, 0o755)
+
+
+in_child(read_search)
 
 # Round 52's case itself: setpriv's own sequence, end to end.
 setpriv = "/usr/bin/setpriv"

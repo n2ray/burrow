@@ -19,6 +19,10 @@
 #define AT_PAGESZ 6
 #define AT_BASE 7
 #define AT_ENTRY 9
+#define AT_UID 11
+#define AT_EUID 12
+#define AT_GID 13
+#define AT_EGID 14
 #define AT_EXECFN 31
 
 struct ehdr {
@@ -126,6 +130,16 @@ static void map_elf_fd(long fd, const char* host, struct image* out, char* inter
     out->phnum = eh.phnum;
 }
 
+/* The kernel saved Burrow's vector, not the one we pass to the guest.
+ * Keep an exec-time copy independent of the guest's mutable stack. */
+static uint64_t saved_auxv[128];
+static size_t saved_bytes;
+
+const void* guest_auxv(size_t* bytes) {
+    *bytes = saved_bytes;
+    return saved_auxv;
+}
+
 void load_and_run(long* sp) {
     long argc = sp[0];
     char** envp = (char**) (sp + 1 + argc + 1);
@@ -167,9 +181,16 @@ void load_and_run(long* sp) {
         case AT_PHNUM: a[1] = program.phnum; break;
         case AT_BASE: a[1] = interpreter.base; break;
         case AT_ENTRY: a[1] = program.entry; break;
-        case AT_EXECFN: a[1] = (uint64_t) cfg.exe; break;
+        case AT_UID: a[1] = cfg.ids[RUID]; break;
+        case AT_EUID: a[1] = cfg.ids[EUID]; break;
+        case AT_GID: a[1] = cfg.ids[RGID]; break;
+        case AT_EGID: a[1] = cfg.ids[EGID]; break;
+        case AT_EXECFN: a[1] = (uint64_t) cfg.execfn; break;
         }
     }
+    saved_bytes = (a + 2 - auxv) * sizeof(*auxv);
+    if (saved_bytes > sizeof(saved_auxv)) die("oversized auxiliary vector", 0);
+    memcpy(saved_auxv, auxv, saved_bytes);
     sys(NR_prctl, 15 /* PR_SET_NAME */, cfg.name, 0, 0);
     burrow_jump(entry, sp);
 }

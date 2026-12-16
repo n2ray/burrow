@@ -75,15 +75,18 @@ int l2s_target(const char* t) {
 }
 
 /* readlinkat already supplied the length. Only inspect the last component. */
-static long resolve_target(const char* intermediate, long size, char* final) {
+long l2s_resolve_target(const char* intermediate, long size, char* final) {
     if (size <= 0 || !target_name(intermediate, size)) return 0;
     long n = read_link(intermediate, final);
-    return n > 5 && final[n - 5] == '.' ? n : 0;
+    if (n <= 5 || final[n - 5] != '.' || !target_name(final, n)) return 0;
+    for (long i = n - 4; i < n; i++)
+        if (final[i] < '0' || final[i] > '9') return 0;
+    return n;
 }
 
 /* The intermediate and file of the faked hard link @host, if it is one. */
 static long resolve_link(const char* host, char* intermediate, char* final) {
-    return resolve_target(intermediate, read_link(host, intermediate), final);
+    return l2s_resolve_target(intermediate, read_link(host, intermediate), final);
 }
 
 static long count_of(const char* final, long n) {
@@ -135,7 +138,13 @@ long l2s_dirents(long dirfd, char* buf, long size) {
         long n = sys(NR_readlinkat, dirfd, (long) (buf + at + 19), (long) target, PATH_MAX - 1);
         if (n <= 5) continue;
         target[n] = 0;
-        if (target[n - 5] != '.' && target_name(target, n)) *type = 8 /* DT_REG */;
+        if (target[n - 5] != '.' && target_name(target, n)) {
+            struct kstat st;
+            if (sys(NR_newfstatat, AT_FDCWD, target, &st, 0) == 0 && (st.mode & S_IFMT) == S_IFREG) {
+                *type = 8 /* DT_REG */;
+                memcpy(buf + at, &st.ino, sizeof(st.ino));
+            }
+        }
     }
     return size;
 }
@@ -177,6 +186,57 @@ int l2s_statx(const char* host, long flags, long mask, struct kstatx* stx) {
     if (sys6(NR_statx, AT_FDCWD, (long) final, flags | AT_SYMLINK_NOFOLLOW, mask, (long) stx, 0) < 0) return 0;
     stx->nlink = (uint32_t) count_of(final, n);
     return 1;
+}
+
+/* Following a symlink to a hard link, or looking up its open descriptor,
+ * lands on the file of the chain. Check its intermediate too: a name that
+ * happens to end in ".0002" is no evidence of a second link. */
+uint32_t l2s_followed_count(const char* host) {
+    char intermediate[PATH_MAX], final[PATH_MAX];
+    long length = length_of(host);
+    long n = resolve_member(host, length, 0, 0, intermediate, final);
+    /* A walked binding outside the root can leave the intermediate to the kernel. */
+    if (!n) n = l2s_resolve_target(host, length, final);
+    return n ? (uint32_t) count_of(final, n) : 1;
+}
+
+/* A descriptor opened before link() follows the inode into and out of the
+ * store, including when another process did the linking. Read its current
+ * path on a cache miss. Never key by fd: close/dup need no trapping. A slot
+ * remembers the ordinary files in a group of 32 consecutive inodes and one
+ * chain's count. The whole table fits in 4 KiB. A racing writer is a miss. */
+uint32_t l2s_fd_count(long fd, uint64_t dev, uint64_t ino) {
+    static struct entry {
+        uint32_t seq, dev, plain, count;
+        uint64_t ino, stamp;
+    } table[128];
+    struct entry* e = &table[(ino >> 5) % 128];
+    uint32_t bit = 1u << (ino & 31);
+    uint64_t stamp = dev <= 0xffffffffu ? path_stamp() : 0;
+    uint32_t s = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+    uint64_t kept = __atomic_load_n(&e->ino, __ATOMIC_RELAXED);
+    int hit = stamp && !(s & 1) && (kept >> 5) == (ino >> 5) &&
+              __atomic_load_n(&e->stamp, __ATOMIC_RELAXED) == stamp && __atomic_load_n(&e->dev, __ATOMIC_RELAXED) == dev;
+    uint32_t plain = hit ? __atomic_load_n(&e->plain, __ATOMIC_RELAXED) : 0;
+    if (hit && ((plain & bit) || kept == ino)) {
+        uint32_t count = plain & bit ? 1 : __atomic_load_n(&e->count, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (count && __atomic_load_n(&e->seq, __ATOMIC_RELAXED) == s) return count;
+    }
+    char host[PATH_MAX];
+    if (fd_path(fd, host, PATH_MAX) <= 0) return 1;
+    uint32_t count = l2s_followed_count(host);
+    if (stamp && !(s & 1) && __atomic_compare_exchange_n(&e->seq, &s, s + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        if (!hit || count != 1) {
+            __atomic_store_n(&e->stamp, stamp, __ATOMIC_RELAXED);
+            __atomic_store_n(&e->dev, (uint32_t) dev, __ATOMIC_RELAXED);
+            __atomic_store_n(&e->ino, ino, __ATOMIC_RELAXED);
+            __atomic_store_n(&e->count, count, __ATOMIC_RELAXED);
+        }
+        __atomic_store_n(&e->plain, count == 1 ? plain | bit : plain & ~bit, __ATOMIC_RELAXED);
+        __atomic_store_n(&e->seq, s + 2, __ATOMIC_RELEASE);
+    }
+    return count;
 }
 
 /* The note of the chain with @intermediate in a store, into @note; 0 if the name is too long. */
@@ -254,6 +314,7 @@ static int collapse(const char* host, const char* intermediate, const char* fina
 /* Drop the displaced name from a chain. rename looks it up before the
  * syscall, when the old destination still has a directory entry. */
 static long drop_link(const char* host, const char* intermediate, const char* final, long n) {
+    path_stamp(); /* join the readers' shared generation before the change */
     char next[PATH_MAX];
     long count = count_of(final, n) - 1;
     long r;
@@ -272,11 +333,12 @@ static long drop_link(const char* host, const char* intermediate, const char* fi
     return sys(NR_unlinkat, AT_FDCWD, final, 0, 0);
 }
 
-long l2s_unlinked(const char* host) {
+long l2s_unlink(const char* host, long flags) {
     char intermediate[PATH_MAX], final[PATH_MAX];
-    long n = resolve_link(host, intermediate, final);
-    if (!n) return 0; /* readlink fails on anything but a symlink */
-    return drop_link(host, intermediate, final, n);
+    long n = flags ? 0 : resolve_link(host, intermediate, final);
+    /* As with rename, count only the names the kernel actually removed. */
+    long r = sys(NR_unlinkat, AT_FDCWD, host, flags, 0);
+    return r == 0 && n ? drop_link(host, intermediate, final, n) : r;
 }
 
 long l2s_rename(const char* from, const char* to, long flags) {
@@ -382,6 +444,7 @@ void l2s_granted(void) {
 }
 
 long l2s_link(const char* old, const char* new, const struct kstat* known, int learn) {
+    path_stamp();
     char intermediate[PATH_MAX], final[PATH_MAX], next[PATH_MAX];
     struct kstat own;
     int stored = 0;
@@ -394,10 +457,11 @@ long l2s_link(const char* old, const char* new, const struct kstat* known, int l
     int symlink = (st->mode & S_IFMT) == S_IFLNK;
     long m = symlink ? read_link(old, next) : 0;
     if (m < 0) return -EIO;
-    long size = resolve_target(next, m, final);
+    long size = l2s_resolve_target(next, m, final);
     if (size) memcpy(intermediate, next, m + 1);
     else size = resolve_member(old, o, next, m, intermediate, final);
     if (size) {
+        if (count_of(final, size) >= 9999) return -31 /* EMLINK: four digits on disk */;
         memcpy(next, final, size - 4);
         put_count(next, size, count_of(final, size) + 1);
         if ((r = sys(NR_renameat, AT_FDCWD, final, AT_FDCWD, next)) < 0) return r;
@@ -433,8 +497,11 @@ long l2s_link(const char* old, const char* new, const struct kstat* known, int l
         }
     }
     r = sys(NR_symlinkat, intermediate, AT_FDCWD, new, 0);
-    if (r < 0) l2s_unlinked(old);
-    else if (stored) {
+    if (r < 0) {
+        if (size) drop_link(old, intermediate, next, size);
+        else if (sys(NR_renameat, AT_FDCWD, final, AT_FDCWD, old) == 0)
+            sys(NR_unlinkat, AT_FDCWD, intermediate, 0, 0);
+    } else if (stored) {
         /* The two names, for collapse(). Without the note the chain stays one, which works as well. */
         char note[PATH_MAX], names[PATH_MAX];
         long w = length_of(new);

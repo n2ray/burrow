@@ -8,7 +8,7 @@ jobs:
   test:
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Build
         run: |
@@ -16,9 +16,13 @@ jobs:
           sudo apt-get install -y clang lld
           make
 
-      - uses: actions/setup-go@v5
+      - name: Ubuntu 26.04 stock packages and emulated hard links
+        run: bash tools/check-ubuntu.sh
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
+          cache: false
 
       - name: Build the Go test
         working-directory: tests/go

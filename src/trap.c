@@ -122,7 +122,7 @@ long install_filter(void) {
     if (cfg.robust) memcpy(trapping + n_trap, robust_only, sizeof robust_only), n_trap += N_ROBUST;
     else n_cond--;
     unsigned n_watched = n_cond + n_trap;
-    struct sock_filter f[12 + N_COND + 2 * N_MAX + 101];
+    struct sock_filter f[12 + N_COND + 2 * N_MAX + 102];
     int i = 0;
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 4}; /* arch */
     f[i++] = (struct sock_filter){JEQ, 1, 0, AUDIT_ARCH_AARCH64};
@@ -166,10 +166,10 @@ long install_filter(void) {
     f[i++] = (struct sock_filter){JEQ, 1, 0, 9 /* NETLINK_AUDIT */};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ERRNO | 93 /* EPROTONOSUPPORT */};
-    /* prctl()'s capability options are the guest's (see do_prctl()); the rest goes on to the
-     * kernel. PR_SET_KEEPCAPS used to be answered with success and no model behind it. */
-    f[i++] = (struct sock_filter){JEQ, 0, 7, NR_prctl};
+    /* Only prctl's auxiliary vector and capability options need translation. */
+    f[i++] = (struct sock_filter){JEQ, 0, 8, NR_prctl};
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 16}; /* args[0], low half */
+    f[i++] = (struct sock_filter){JEQ, 4, 0, PR_GET_AUXV};
     f[i++] = (struct sock_filter){JEQ, 3, 0, PR_SET_KEEPCAPS};
     f[i++] = (struct sock_filter){JEQ, 2, 0, PR_GET_KEEPCAPS};
     f[i++] = (struct sock_filter){JEQ, 1, 0, PR_SET_SECUREBITS};
@@ -295,10 +295,10 @@ static int has_cap(int cap) { return capable(cap) || own_namespace; }
  * gid ones CAP_SETGID. */
 static int may_set_ids(int base) { return has_cap(base == RUID ? CAP_SETUID : CAP_SETGID); }
 
-/* Root's file access: Linux opens a file whatever its mode with either DAC capability
- * (inode_permission()); the app's own files, shown as root's (fake_owner()), are the ones a
- * fake root is lent (open_as_root(), unlock_dir()). */
-static int may_ignore_permissions(void) { return capable(CAP_DAC_OVERRIDE) || capable(CAP_DAC_READ_SEARCH); }
+/* CAP_DAC_READ_SEARCH permits reading and directory searches, not writes. */
+static int may_ignore_permissions(uint64_t set, int writing) {
+    return (set & (1ull << CAP_DAC_OVERRIDE)) || (!writing && (set & (1ull << CAP_DAC_READ_SEARCH)));
+}
 
 /* cap_emulate_setxuid(): a drop out of root clears the effective set and, without
  * KEEPCAPS, the permitted one; a return to euid 0 makes the effective set the permitted
@@ -329,6 +329,7 @@ static long set_ids(int base, uint32_t r, uint32_t e, uint32_t s, int kind) {
     uint32_t none = (uint32_t) -1;
     uint32_t old_r = id(base), old_e = id(base + 1), old_s = id(base + 2);
     if (kind == 1) { /* setuid */
+        if (r == none) return -EINVAL;
         if (privileged) {
             set_id(base, r), set_id(base + 1, r), set_id(base + 2, r), set_id(base + 3, r);
         } else if (r == id(base) || r == id(base + 2)) {
@@ -340,6 +341,8 @@ static long set_ids(int base, uint32_t r, uint32_t e, uint32_t s, int kind) {
         return 0;
     }
     if (!privileged) {
+        /* setreuid may choose a saved id as the effective id only. */
+        if (kind == 2 && r != none && r != old_r && r != old_e) return -EPERM;
         if (r != none && !one_of(r, base)) return -EPERM;
         if (e != none && !one_of(e, base)) return -EPERM;
         if (s != none && !one_of(s, base)) return -EPERM;
@@ -365,6 +368,8 @@ static long get_ids(int base, uint32_t* r, uint32_t* e, uint32_t* s) {
 
 static long set_fs_id(int base, uint32_t v) {
     uint32_t old = id(base + 3);
+    /* setfsuid(-1) and setfsgid(-1) query the id, even with CAP_SETUID/SETGID. */
+    if (v == (uint32_t) -1) return old;
     if (may_set_ids(base) || one_of(v, base) || v == old) {
         set_id(base + 3, v);
         if (base == RUID) setfsid_caps(old, v);
@@ -448,9 +453,20 @@ static long do_capset(const struct cap_header* h, const struct cap_data* d) {
     return 0;
 }
 
-/* prctl()'s capability options: KEEPCAPS and the securebits, as cap_task_prctl() has them. */
 static long do_prctl(const uint64_t* x) {
     switch ((int) x[0]) {
+    case PR_GET_AUXV: {
+        /* Ubuntu's uutils reads AT_EXECFN here. Let the kernel check the
+         * arguments and buffer, and preserve its padded size and errors. */
+        long r = sys6(NR_prctl, PR_GET_AUXV, x[1], x[2], x[3], x[4], 0);
+        if (r <= 0) return r;
+        size_t bytes;
+        const void* auxv = guest_auxv(&bytes);
+        if (bytes > (size_t) r) bytes = r;
+        if (bytes > x[2]) bytes = x[2];
+        if (bytes) memcpy((void*) x[1], auxv, bytes);
+        return r;
+    }
     case PR_GET_KEEPCAPS:
         return (cfg.securebits & SECBIT_KEEP_CAPS) != 0;
     case PR_SET_KEEPCAPS:
@@ -771,7 +787,7 @@ static long do_readlink(long dirfd, const char* path, char* buf, long size) {
     long r = guest_absolute(dirfd, path, guest);
     if (r < 0) return r;
     if (!may_inspect(guest)) return -EACCES;
-    if (same(guest, "/proc/self/exe") || same(guest, "/proc/thread-self/exe")) {
+    if (proc_self_file(guest, "/exe")) {
         r = copy(target, PATH_MAX, cfg.exe);
     } else {
         long fd;
@@ -870,6 +886,11 @@ static int camera_lookup(long r, long dirfd, const char* path) {
     return video_node_of(dirfd, path);
 }
 
+static void fd_links(long fd, long r, struct kstat* st) {
+    if (r == 0 && (st->mode & S_IFMT) == S_IFREG && st->nlink == 1)
+        st->nlink = l2s_fd_count(fd, st->dev, st->ino);
+}
+
 /* stat() and lstat(): a faked hard link shows as its file. The last
  * component is looked at unfollowed first: most are no symlink, and that one
  * call answers both. */
@@ -877,14 +898,17 @@ static long do_stat(long dirfd, const char* path, struct kstat* st, long flags) 
     long r;
     if (empty(path) && (flags & AT_EMPTY_PATH)) {
         r = sys(NR_newfstatat, dirfd, path, st, flags);
+        fd_links(dirfd, r, st);
     } else {
         char host[PATH_MAX];
         r = stat_host(dirfd, path, 0, host, st);
         int camera = camera_lookup(r, dirfd, path);
         if (camera >= 0 && video_stat(camera, st)) r = 0;
         if (r == -EACCES && made_up(host)) r = proc_stat(st);
-        if (r == 0 && (st->mode & S_IFMT) == S_IFLNK && !l2s_stat(host, st) && !(flags & AT_SYMLINK_NOFOLLOW))
+        if (r == 0 && (st->mode & S_IFMT) == S_IFLNK && !l2s_stat(host, st) && !(flags & AT_SYMLINK_NOFOLLOW)) {
             r = stat_host(dirfd, path, 1, host, st);
+            if (r == 0 && (st->mode & S_IFMT) == S_IFREG && st->nlink == 1) st->nlink = l2s_followed_count(host);
+        }
     }
     fake_stat(r, st);
     return r;
@@ -906,7 +930,11 @@ static long statx_host(long dirfd, const char* path, int follow, long flags, lon
 static long do_statx(long dirfd, const char* path, long flags, long mask, struct kstatx* stx) {
     long r;
     if (empty(path) && (flags & AT_EMPTY_PATH)) {
-        r = sys6(NR_statx, dirfd, (long) path, flags, mask | 1 /* STATX_TYPE */, (long) stx, 0);
+        r = sys6(NR_statx, dirfd, (long) path, flags, mask | 0x101 /* TYPE | INO */, (long) stx, 0);
+        if (r == 0 && (stx->mode & S_IFMT) == S_IFREG && stx->nlink == 1) {
+            uint64_t dev = (stx->dev_major << 8) | (stx->dev_minor & 255) | ((stx->dev_minor & ~255u) << 12);
+            stx->nlink = l2s_fd_count(dirfd, dev, stx->ino);
+        }
     } else {
         char host[PATH_MAX];
         long nofollow = (flags & ~AT_EMPTY_PATH) | AT_SYMLINK_NOFOLLOW;
@@ -915,8 +943,10 @@ static long do_statx(long dirfd, const char* path, long flags, long mask, struct
         if (camera >= 0 && video_statx(camera, mask, stx)) r = 0;
         if (r == -EACCES && made_up(host)) r = proc_statx(stx);
         if (r == 0 && (stx->mode & S_IFMT) == S_IFLNK && !l2s_statx(host, nofollow, mask, stx) &&
-            !(flags & AT_SYMLINK_NOFOLLOW))
+            !(flags & AT_SYMLINK_NOFOLLOW)) {
             r = statx_host(dirfd, path, 1, flags, mask | 1 /* STATX_TYPE */, host, stx);
+            if (r == 0 && (stx->mode & S_IFMT) == S_IFREG && stx->nlink == 1) stx->nlink = l2s_followed_count(host);
+        }
     }
     fake_statx(r, stx);
     return r;
@@ -1193,21 +1223,48 @@ static long do_sockname(long nr, long fd, char* addr, uint32_t* length) {
     return 0;
 }
 
-/* The emulated ids of Burrow process @pid, read where Burrow keeps them:
- * its image is at the same address in every process. */
-static int peer_ids(long pid, uint32_t* ids) {
+static int burrow_process(long pid) {
     char link[48] = "/proc/", exe[512];
     char* end = format_unsigned(link + 6, (unsigned long) pid);
     memcpy(end, "/exe", 5);
     long n = sys(NR_readlinkat, AT_FDCWD, link, exe, sizeof(exe) - 1);
     if (n <= 0) return 0;
     exe[n] = 0;
-    if (!same(exe, cfg.self)) return 0;
+    return same(exe, cfg.self);
+}
+
+/* The emulated ids of Burrow process @pid, read where Burrow keeps them:
+ * its image is at the same address in every process. */
+static int peer_ids(long pid, uint32_t* ids) {
+    if (!burrow_process(pid)) return 0;
     struct {
         void* base;
         size_t length;
     } local = {ids, sizeof(cfg.ids)}, remote = {cfg.ids, sizeof(cfg.ids)};
     return sys6(NR_process_vm_readv, pid, (long) &local, 1, (long) &remote, 1, 0) == (long) sizeof(cfg.ids);
+}
+
+/* A reader of /proc/<pid>/status needs that process's groups and capabilities
+ * as well as its ids. Leave the kernel's lines alone for an unknown peer. */
+int status_credentials(long pid, struct status_credentials* out) {
+    if (pid == sys(NR_getpid, 0, 0, 0, 0)) {
+        for (int i = 0; i < ID_COUNT; i++) out->ids[i] = id(i);
+        for (int i = 0; i < CAP_SET_COUNT; i++) out->caps[i] = caps(i);
+        out->group_count = cfg.group_count;
+        memcpy(out->groups, cfg.groups, sizeof(cfg.groups));
+    } else {
+        if (!burrow_process(pid)) return 0;
+        struct {
+            void* base;
+            size_t length;
+        } local[] = {{out->ids, sizeof(out->ids)}, {out->caps, sizeof(out->caps)},
+                     {out->groups, sizeof(out->groups)}, {&out->group_count, sizeof(out->group_count)}},
+          remote[] = {{cfg.ids, sizeof(cfg.ids)}, {cfg.caps, sizeof(cfg.caps)},
+                      {cfg.groups, sizeof(cfg.groups)}, {&cfg.group_count, sizeof(cfg.group_count)}};
+        long length = sizeof(cfg.ids) + sizeof(cfg.caps) + sizeof(cfg.groups) + sizeof(cfg.group_count);
+        if (sys6(NR_process_vm_readv, pid, (long) local, 4, (long) remote, 4, 0) != length) return 0;
+    }
+    return (unsigned) out->group_count <= MAX_GROUPS;
 }
 
 /* getsockopt(SO_PEERCRED): the peer's real ids become its fake ones, root's
@@ -1428,7 +1485,8 @@ long emulate_execve(long dirfd, const char* path, char* const* argv, char* const
     while (argv != 0 && argv[argc] != 0) argc++;
     while (envp != 0 && envp[envc] != 0) envc++;
 
-    struct exec_state next = {.exe = resolved, .host_exe = host, .name = name, .prog_fd = prog_fd, .exec_fd = exec_fd};
+    struct exec_state next = {.exe = resolved, .host_exe = host, .name = name, .prog_fd = prog_fd, .exec_fd = exec_fd,
+                              .execfn = path, .exec_dirfd = (int) dirfd};
     exec_credentials(&next, set_ids_mode);
 
     /* Most argv/envp pointer vectors and the BURROW variable fit in the
@@ -1436,7 +1494,7 @@ long emulate_execve(long dirfd, const char* path, char* const* argv, char* const
      * for large environments and sessions with hundreds of bindings. */
     long words = head_count + argc + envc + 3;
     long bytes = words * (long) sizeof(char*);
-    long size = bytes + 3 * PATH_MAX + MAX_BINDS * 800 + 160;
+    long size = bytes + 4 * PATH_MAX + MAX_BINDS * 800 + 160;
     char** block = scratch.vector;
     r = -E2BIG;
     if (bytes + 7 < PATH_MAX)
@@ -1478,7 +1536,7 @@ long emulate_execve(long dirfd, const char* path, char* const* argv, char* const
  * root the directory of @host, if ours, gets u+wx for the call. Its path into
  * @dir, its mode into @mode; 0 when there was nothing to open up. */
 static int unlock_dir(const char* host, char* dir, uint32_t* mode) {
-    if (!may_ignore_permissions()) return 0;
+    if (!capable(CAP_DAC_OVERRIDE)) return 0;
     long n = copy(dir, PATH_MAX, host);
     if (n < 0) return 0;
     while (n > 1 && dir[n - 1] == '/') n--; /* mkdir("a/b/") */
@@ -1572,6 +1630,7 @@ static int id_map(const char* host) {
 }
 
 static long open_as_root(long nr, const char* host, long flags, long a, long b) {
+    if (!(flags & O_PATH) && proc_self_file(host, "/auxv")) return proc_auxv_open(host, flags);
     if (!(flags & O_PATH) && proc_maps(host)) return proc_maps_open(host, flags);
     if (!(flags & O_PATH) && proc_status(host)) return proc_status_open(host, flags);
     if (!(flags & O_PATH) && own_mountinfo(host)) return mountinfo_open(flags);
@@ -1587,7 +1646,9 @@ static long open_as_root(long nr, const char* host, long flags, long a, long b) 
     int net = r == -EACCES && !(flags & O_PATH) ? netstat_file(host) : -1;
     if (net >= 0) return netstat_open(net, flags);
     if (r == -ENOENT && id_map(host)) return sys(NR_openat, AT_FDCWD, "/dev/null", flags & ~(long) (O_CREAT | O_EXCL), 0);
-    if (r != -EACCES || !may_ignore_permissions() || (flags & O_PATH)) return r;
+    if (r != -EACCES || (flags & O_PATH)) return r;
+    int writing = (flags & O_ACCMODE) != O_RDONLY || (flags & 01000 /* O_TRUNC */);
+    if (!may_ignore_permissions(caps(CAP_EFFECTIVE), writing)) return r;
     struct kstat st;
     if ((flags & O_CREAT) && sys(NR_newfstatat, AT_FDCWD, host, &st, AT_SYMLINK_NOFOLLOW) == -ENOENT) {
         /* A new file in a read-only directory. */
@@ -1599,7 +1660,7 @@ static long open_as_root(long nr, const char* host, long flags, long a, long b) 
         return r;
     }
     if (sys(NR_newfstatat, AT_FDCWD, host, &st, 0) < 0 || st.uid != cfg.real_uid) return r;
-    uint32_t need = (flags & 3) == 0 ? 0400 : (flags & 3) == 1 ? 0200 : 0600;
+    uint32_t need = (flags & O_ACCMODE) == 1 ? 0200 : writing ? 0600 : 0400;
     if ((st.mode & need) == need) return r;
     if (sys(NR_fchmodat, AT_FDCWD, host, (st.mode & 07777) | need, 0) < 0) return r;
     r = sys(nr, AT_FDCWD, host, a, b);
@@ -1642,6 +1703,24 @@ static int readable_sysfs_dir(const char* host) {
     return (st.mode & S_IFMT) == S_IFDIR && (st.mode & 05) == 05;
 }
 
+/* A permission probe before open() should agree with open_as_root(). Check only
+ * denied probes, only for the app's own files, and only when their mode explains
+ * the denial. access() uses the real ids, AT_EACCESS the effective credentials. */
+static long access_host(long dirfd, const char* path, long mode, long flags) {
+    long r = flags ? sys(NR_faccessat2, dirfd, path, mode, flags) : sys(NR_faccessat, dirfd, path, mode, 0);
+    if (r != -EACCES || mode == 0) return r;
+    uint64_t set = (flags & 0x200 /* AT_EACCESS */) || (cfg.securebits & SECBIT_NO_SETUID_FIXUP)
+                       ? caps(CAP_EFFECTIVE) : id(RUID) == 0 ? caps(CAP_PERMITTED) : 0;
+    if (!may_ignore_permissions(set, mode & 2 /* W_OK */)) return r;
+    struct kstat st;
+    if (sys(NR_newfstatat, dirfd, path, &st, flags & (AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW)) < 0 ||
+        st.uid != cfg.real_uid || ((st.mode >> 6) & mode) == mode)
+        return r;
+    if ((st.mode & S_IFMT) == S_IFDIR) return 0;
+    /* A regular file still needs execute permission. */
+    return (st.mode & S_IFMT) == S_IFREG && !(mode & X_OK) ? 0 : r;
+}
+
 /* faccessat() and faccessat2(): the made-up files of /proc and /proc/net are readable,
  * the directories of /sys as on Linux, and the guest's /dev is a directory whose
  * listing Burrow serves - so it may be read, though not written, as open() says. */
@@ -1650,10 +1729,10 @@ static long do_access(long dirfd, const char* path, long mode, long flags) {
     long fd, r = host_fd(dirfd, path, !(flags & AT_SYMLINK_NOFOLLOW), host, &fd);
     if (r < 0) return r;
     if (fd >= 0) {
-        r = sys(NR_faccessat2, fd, "", mode, (flags & ~AT_SYMLINK_NOFOLLOW) | AT_EMPTY_PATH);
+        r = access_host(fd, "", mode, (flags & ~AT_SYMLINK_NOFOLLOW) | AT_EMPTY_PATH);
         sys(NR_close, fd, 0, 0, 0);
     } else {
-        r = flags ? sys(NR_faccessat2, AT_FDCWD, host, mode, flags) : sys(NR_faccessat, AT_FDCWD, host, mode, 0);
+        r = access_host(AT_FDCWD, host, mode, flags);
         if (r == -EACCES && !(mode & 3 /* W_OK | X_OK */) && made_up(host)) return 0;
     }
     if (r == -ENOENT || r == -EACCES) {
@@ -2164,13 +2243,14 @@ static long emulate(long nr, const uint64_t* x) {
     case NR_newfstatat: return do_stat(dirfd, path, (struct kstat*) x[2], (long) x[3]);
     case NR_fstat: {
         long r = sys(NR_fstat, x[0], x[1], 0, 0);
+        fd_links(dirfd, r, (struct kstat*) x[1]);
         fake_stat(r, (struct kstat*) x[1]);
         return r;
     }
     case NR_statx: return do_statx(dirfd, path, (long) x[2], (long) x[3], (struct kstatx*) x[4]);
     case NR_faccessat: return do_access(dirfd, path, (long) x[2], 0);
     case NR_faccessat2:
-        if (empty(path) && (x[3] & AT_EMPTY_PATH)) return sys(NR_faccessat2, x[0], path, x[2], x[3]);
+        if (empty(path) && (x[3] & AT_EMPTY_PATH)) return access_host(dirfd, path, (long) x[2], (long) x[3]);
         return do_access(dirfd, path, (long) x[2], (long) x[3]);
     case NR_readlinkat: return do_readlink(dirfd, path, (char*) x[2], (long) x[3]);
     case NR_getcwd: return do_getcwd((char*) x[0], (long) x[1]);
@@ -2197,9 +2277,8 @@ static long emulate(long nr, const uint64_t* x) {
         char host[PATH_MAX];
         long r = host_path(dirfd, path, 0, host);
         if (r < 0) return r;
-        if (!(x[2] & 0x200 /* AT_REMOVEDIR */) && (r = l2s_unlinked(host)) < 0) return r;
         /* Root removes from read-only directories too (rm -rf of Go's module cache). */
-        return IN_LOCKED_DIR(host, sys(NR_unlinkat, AT_FDCWD, host, x[2], 0));
+        return IN_LOCKED_DIR(host, l2s_unlink(host, (int) x[2]));
     }
     case NR_symlinkat: {
         dirfd = (long) (int) x[1];
@@ -2208,7 +2287,8 @@ static long emulate(long nr, const uint64_t* x) {
     }
     case NR_linkat: {
         char from[PATH_MAX], to[PATH_MAX];
-        long flags = (long) x[4];
+        long flags = (int) x[4];
+        if (flags & ~(AT_EMPTY_PATH | AT_SYMLINK_FOLLOW)) return -EINVAL;
         long r;
         if (empty(path) && (flags & AT_EMPTY_PATH)) {
             /* The file of descriptor @dirfd, by its host path: an unnamed one (O_TMPFILE) cannot get a name. */
@@ -2386,7 +2466,16 @@ static long emulate(long nr, const uint64_t* x) {
         /* shortcut: more groups than MAX_GROUPS fail; raise it if a program needs them. */
         if (size < 0 || size > MAX_GROUPS) return -EINVAL;
         if (size > 0 && x[1] == 0) return -EFAULT;
-        memcpy(cfg.groups, (const uint32_t*) x[1], size * sizeof(uint32_t));
+        /* Linux rejects an unmapped gid and sorts the list before publishing it. */
+        uint32_t groups[MAX_GROUPS];
+        for (long i = 0; i < size; i++) {
+            uint32_t gid = ((const uint32_t*) x[1])[i];
+            if (gid == (uint32_t) -1) return -EINVAL;
+            long j = i;
+            while (j > 0 && groups[j - 1] > gid) groups[j] = groups[j - 1], j--;
+            groups[j] = gid;
+        }
+        memcpy(cfg.groups, groups, size * sizeof(uint32_t));
         cfg.group_count = (int) size;
         return 0;
     }

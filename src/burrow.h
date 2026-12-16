@@ -122,6 +122,7 @@ enum {
 #define PR_GET_SECUREBITS 27
 #define PR_SET_SECUREBITS 28
 #define PR_SET_NO_NEW_PRIVS 38
+#define PR_GET_AUXV 0x41555856
 
 /* The capabilities Burrow's model knows: the numbers are the kernel's, and a set is one
  * word (CAP_LAST_CAP is 40 on the kernels the app runs on). */
@@ -245,6 +246,7 @@ struct config {
     int group_count;
     char exe[PATH_MAX];      /* the guest program, as a guest path */
     char host_exe[PATH_MAX]; /* and as a host path */
+    char execfn[PATH_MAX + 32]; /* original spelling plus execveat's optional /dev/fd/N/ */
     char name[16];           /* its process name: the file execve() was given */
     uint16_t dns_port;       /* the app's DNS proxy on 127.0.0.1, 0 if none */
     char stats[512];         /* the statistics file (-s), a host path; empty if none */
@@ -317,7 +319,8 @@ __attribute__((noreturn)) void die(const char* a, const char* b);
 void set_root_alias(void);
 /* Only the fields that change across exec. Keep the current image's cfg intact. */
 struct exec_state {
-    const char *exe, *host_exe, *name;
+    const char *exe, *host_exe, *name, *execfn;
+    long exec_dirfd;
     long prog_fd, exec_fd;
     uint32_t ids[ID_COUNT], securebits;
     uint64_t caps[CAP_SET_COUNT];
@@ -341,6 +344,7 @@ void bindings_changed(void);
 /* A path-mutating call (see path_mutates()): every path remembered may answer another way now. */
 int path_mutates(long nr);
 void paths_changed(void);
+uint64_t path_stamp(void); /* a shared generation for cached link counts, zero if unavailable */
 /* BURROW_NO_PATH_CACHE=1 in the environment: the path cache off, for A/B. */
 void path_cache_switch(char** envp);
 /* Whether the guest sees the host path @host (in the root or a binding). */
@@ -409,8 +413,17 @@ int proc_file(const char* host); /* its index, -1 if none */
 long proc_open(int which, long flags);
 void proc_rewind(long fd); /* lseek(fd, 0, SEEK_SET): a made-up file's content made again */
 int proc_maps(const char* host); /* 1 for /proc/<pid>/maps */
+int proc_self_file(const char* path, const char* leaf);
+long proc_auxv_open(const char* host, long flags);
 long proc_maps_open(const char* host, long flags);
 int proc_status(const char* host); /* 1 for /proc/<pid>/status */
+struct status_credentials {
+    uint32_t ids[ID_COUNT];
+    uint64_t caps[CAP_SET_COUNT];
+    uint32_t groups[MAX_GROUPS];
+    int group_count;
+};
+int status_credentials(long pid, struct status_credentials* out);
 long proc_status_open(const char* host, long flags);
 int proc_mounts(const char* host); /* 1 for /proc/<pid>/mounts, 2 for mountinfo */
 long proc_mounts_open(const char* host, long flags);
@@ -429,15 +442,19 @@ long shm_truncate(const char* host, int64_t length); /* truncate */
 /* l2s.c */
 int l2s_stat(const char* host, struct kstat* st);
 int l2s_statx(const char* host, long flags, long mask, struct kstatx* stx);
+uint32_t l2s_fd_count(long fd, uint64_t dev, uint64_t ino);
+uint32_t l2s_followed_count(const char* host);
 long l2s_link(const char* old, const char* new, const struct kstat* st, int learn);
 int l2s_refused(const char* old, const char* new, struct kstat* st); /* st->dev nonzero if both paths were checked */
 void l2s_granted(void);
 long rename_as_root(const char* from, const char* to, long flags);
 long l2s_rename(const char* from, const char* to, long flags);
-long l2s_unlinked(const char* host);
+long l2s_unlink(const char* host, long flags);
 int l2s_target(const char* t); /* whether the symlink content @t names a faked hard link */
+long l2s_resolve_target(const char* intermediate, long size, char* final);
 int l2s_file(const char* host, char* final); /* the file of the faked hard link @host, if it is one */
 long l2s_dirents(long dirfd, char* buf, long size); /* getdents64() entries of faked hard links as files */
 
 /* elf.c */
 __attribute__((noreturn)) void load_and_run(long* sp);
+const void* guest_auxv(size_t* bytes);

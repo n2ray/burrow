@@ -20,6 +20,18 @@ def check(root, case):
     dst.write_bytes(b"old")
     os.link(dst, peer)
     src.write_bytes(b"new")
+    if case == "dpkg-backup":
+        # A package keeps a hard-linked backup while installing a replacement.
+        # Any open descriptor stays on the old inode until and after cleanup.
+        with dst.open("rb") as old:
+            assert os.fstat(old.fileno()).st_nlink == 2
+            os.replace(src, dst)
+            assert os.fstat(old.fileno()).st_nlink == 1
+            assert os.fstat(old.fileno()).st_ino == peer.stat().st_ino != dst.stat().st_ino
+            peer.unlink()
+            assert os.fstat(old.fileno()).st_nlink == 0
+            assert old.read() == b"old" and dst.read_bytes() == b"new"
+        return
     if case == "replace":
         os.replace(src, dst)
         assert not src.exists() and dst.read_bytes() == b"new"
@@ -46,7 +58,7 @@ def check(root, case):
     assert src.read_bytes() == b"new"
 
 
-for case in ("no-replace", "missing-source", "exchange", "same-inode", "same-name", "replace"):
+for case in ("no-replace", "missing-source", "exchange", "same-inode", "same-name", "replace", "dpkg-backup"):
     with tempfile.TemporaryDirectory() as directory:
         check(Path(directory), case)
         print("ok  ", case)

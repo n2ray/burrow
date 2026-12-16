@@ -45,7 +45,7 @@ static char* put_number(char* at, char* end, unsigned long value) {
 
 long encode_config(char* to, long size, const struct exec_state* next) {
     char* end = to + size;
-    char* at = put(to, end, "13");
+    char* at = put(to, end, "14");
     at = put_number(at, end, cfg.kgsl_rdev);
     at = put(at, end, cfg.root);
     at = put(at, end, cfg.self);
@@ -85,6 +85,18 @@ long encode_config(char* to, long size, const struct exec_state* next) {
         at = put_number(at, end, cfg.robust_socket_ino);
         at = put_number(at, end, cfg.robust_gate_ino);
     }
+    /* Last so a separator in the original spelling is just a byte. */
+    /* A relative execveat names the directory by its descriptor, even
+     * when the descriptor will be closed in the new image. */
+    if (at && next->exec_dirfd != AT_FDCWD && next->execfn[0] != '/') {
+        char prefix[32] = "/dev/fd/";
+        char* p = format_unsigned(prefix + 8, (unsigned int) next->exec_dirfd);
+        if (next->execfn[0]) *p++ = '/';
+        if (p - prefix >= end - at) return -E2BIG;
+        memcpy(at, prefix, p - prefix);
+        at += p - prefix;
+    }
+    at = put(at, end, next->execfn);
     if (at == 0) return -E2BIG;
     at[-1] = 0;
     return at - 1 - to;
@@ -112,7 +124,7 @@ static int take_number(const char** s, unsigned long* value) {
 int decode_config(const char* s) {
     char version[8];
     unsigned long v;
-    if (!take(&s, version, sizeof(version)) || !same(version, "13")) return 0;
+    if (!take(&s, version, sizeof(version)) || !same(version, "14")) return 0;
     if (!take_number(&s, &v)) return 0;
     cfg.kgsl_rdev = v;
     if (!take(&s, cfg.root, sizeof(cfg.root)) || !take(&s, cfg.self, sizeof(cfg.self))) return 0;
@@ -172,18 +184,15 @@ int decode_config(const char* s) {
         b->guest_length = length_of(b->guest);
         b->host_length = length_of(b->host);
     }
-    cfg.robust = 0;
-    if (*s) {
-        if (!take_number(&s, &v) || v > 1) return 0;
-        cfg.robust = (int)v;
-        if (cfg.robust) {
-            if (!take_number(&s, &v)) return 0;
-            cfg.robust_socket_ino = v;
-            if (!take_number(&s, &v)) return 0;
-            cfg.robust_gate_ino = v;
-        }
-        if (*s) return 0;
+    if (!take_number(&s, &v) || v > 1) return 0;
+    cfg.robust = (int) v;
+    if (cfg.robust) {
+        if (!take_number(&s, &v)) return 0;
+        cfg.robust_socket_ino = v;
+        if (!take_number(&s, &v)) return 0;
+        cfg.robust_gate_ino = v;
     }
+    if (!*s || copy(cfg.execfn, sizeof(cfg.execfn), s) < 0) return 0;
     cfg.root_length = length_of(cfg.root);
     set_root_alias();
     return 1;

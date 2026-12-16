@@ -220,6 +220,15 @@ switch at launch: `shm.py` a `/dev/shm` binding with `--shm-cap` and
 `BURROW_TEST_SHM_CAP` (the same number), `robust.py`'s recovery cases `--robust`
 and `BURROW_TEST_ROBUST=1` -- without it they say they did not run.
 
+On arm64 Linux, run `bash tools/check-ubuntu.sh` after `make` for the
+Ubuntu 26.04 check used by CI. It verifies the Ubuntu Base archive against
+a pinned SHA-256. An optional first argument supplies the archive locally.
+The test runs the distribution's unmodified uutils applets and checks
+APT's dependency state. A test filter makes `linkat` return `EPERM` and
+`openat2` return `ENOSYS` so the hard-link fallback also runs on Linux.
+The test exercises the names used during package replacement. It does
+not download package updates or require an Android device.
+
 ## License
 
 GPL-3.0, see [LICENSE](LICENSE).
