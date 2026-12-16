@@ -204,15 +204,15 @@ uint32_t l2s_followed_count(const char* host) {
  * store, including when another process did the linking. Read its current
  * path on a cache miss. Never key by fd: close/dup need no trapping. A slot
  * remembers the ordinary files in a group of 32 consecutive inodes and one
- * chain's count. The whole table fits in 4 KiB. A racing writer is a miss. */
-uint32_t l2s_fd_count(long fd, uint64_t dev, uint64_t ino) {
+ * chain's count. Allow for gaps and collisions when walking thousands of
+ * files (16 KiB, allocated on first touch). A racing writer is a miss. */
+static uint32_t cached_count(long fd, uint64_t dev, uint64_t ino, uint64_t stamp) {
     static struct entry {
         uint32_t seq, dev, plain, count;
         uint64_t ino, stamp;
-    } table[128];
-    struct entry* e = &table[(ino >> 5) % 128];
+    } table[512];
+    struct entry* e = &table[(ino >> 5) % (sizeof(table) / sizeof(*table))];
     uint32_t bit = 1u << (ino & 31);
-    uint64_t stamp = dev <= 0xffffffffu ? path_stamp() : 0;
     uint32_t s = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
     uint64_t kept = __atomic_load_n(&e->ino, __ATOMIC_RELAXED);
     int hit = stamp && !(s & 1) && (kept >> 5) == (ino >> 5) &&
@@ -223,9 +223,13 @@ uint32_t l2s_fd_count(long fd, uint64_t dev, uint64_t ino) {
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (count && __atomic_load_n(&e->seq, __ATOMIC_RELAXED) == s) return count;
     }
-    char host[PATH_MAX];
-    if (fd_path(fd, host, PATH_MAX) <= 0) return 1;
-    uint32_t count = l2s_followed_count(host);
+    uint32_t count = 1;
+    if (fd >= 0) {
+        char host[PATH_MAX];
+        long n = fd_path(fd, host, PATH_MAX);
+        if (n <= 0) return 1;
+        if (target_name(host, n)) count = l2s_followed_count(host);
+    }
     if (stamp && !(s & 1) && __atomic_compare_exchange_n(&e->seq, &s, s + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
         if (!hit || count != 1) {
             __atomic_store_n(&e->stamp, stamp, __ATOMIC_RELAXED);
@@ -237,6 +241,18 @@ uint32_t l2s_fd_count(long fd, uint64_t dev, uint64_t ino) {
         __atomic_store_n(&e->seq, s + 2, __ATOMIC_RELEASE);
     }
     return count;
+}
+
+uint32_t l2s_fd_count(long fd, uint64_t dev, uint64_t ino) {
+    return cached_count(fd, dev, ino, dev <= 0xffffffffu ? path_stamp() : 0);
+}
+
+/* The FIFO probe saw a regular file without following its last component.
+ * A chain's file always has the reserved prefix. Remember the inode we
+ * actually inspected, even if open races with a replacement or a dup2. */
+void l2s_plain(const char* host, const struct kstat* st, uint64_t stamp) {
+    if (stamp && st->dev <= 0xffffffffu && st->nlink == 1 && (st->mode & S_IFMT) == S_IFREG && !l2s_target(host))
+        cached_count(-1, st->dev, st->ino, stamp);
 }
 
 /* The note of the chain with @intermediate in a store, into @note; 0 if the name is too long. */

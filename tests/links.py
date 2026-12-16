@@ -133,6 +133,22 @@ def descriptor_links(d, where):
                 os._exit(0)
             assert os.waitpid(pid, 0)[1] == 0
             ok(counts(fd, 3) and counts(other, 3), where + ": another process added a name")
+            # Neither a reused descriptor number nor a final symlink (including
+            # procfs) may seed an ordinary-file count for the chain.
+            plain = d + "/plain"
+            new = os.open(plain, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            try:
+                assert counts(new, 1)
+                os.dup2(fd, new)
+                os.unlink(plain)  # invalidate cached counts before procfs is consulted
+                via = os.open("/proc/self/fd/%d" % new, os.O_RDONLY)
+                try:
+                    ok(counts(new, 3) and counts(via, 3) and counts(other, 3),
+                       where + ": dup2 and reopening through procfs preserve link counts")
+                finally:
+                    os.close(via)
+            finally:
+                os.close(new)
             os.unlink(third)
             os.unlink(alias)
             os.unlink(dst)

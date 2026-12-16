@@ -1635,7 +1635,7 @@ static long open_as_root(long nr, const char* host, long flags, long a, long b) 
     if (!(flags & O_PATH) && proc_status(host)) return proc_status_open(host, flags);
     if (!(flags & O_PATH) && own_mountinfo(host)) return mountinfo_open(flags);
     if (!(flags & O_PATH) && guest_mounts_file(host)) return proc_mounts_open(host, flags);
-    long r = open_waits(host, flags) ? waiting(nr, AT_FDCWD, (long) host, a, b, 0, 0) : sys(nr, AT_FDCWD, host, a, b);
+    long r = open_checked(nr, host, flags, a, b);
     if (r == -ELOOP && (flags & O_NOFOLLOW) && !(flags & O_PATH)) {
         /* A faked hard link is its file, also unfollowed (ostree's checkouts). */
         char final[PATH_MAX];

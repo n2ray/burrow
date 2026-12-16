@@ -69,6 +69,15 @@ print(os.fsdecode(libc.getauxval(31)), os.readlink('/proc/self/exe'))
 """
 ok(run("other-argv0", "-c", probe, executable="./invoke", cwd=d) == "./invoke " + d + "/applet\n",
    "AT_EXECFN before link resolution, exe after it, independent of argv[0]")
+overwrite_name = """
+import ctypes, os
+libc = ctypes.CDLL(None)
+libc.getauxval.restype = ctypes.c_void_p
+ctypes.memset(libc.getauxval(31), ord('?'), 1)
+print(os.readlink('/proc/self/exe'))
+"""
+ok(run(d + "/applet", "-c", overwrite_name) == d + "/applet\n",
+   "changing AT_EXECFN leaves /proc/self/exe intact even when both names matched")
 
 libc = ctypes.CDLL(None, use_errno=True)
 libc.getauxval.restype = ctypes.c_ulong
@@ -177,6 +186,13 @@ pid = harness.fork()
 if pid == 0:
     os.execve("/bin/sh", ["sh", "-c", 'exit "$CODE"'], {"CODE": "7"})
 ok(os.waitpid(pid, 0)[1] >> 8 == 7, "execve with an environment")
+
+pid = harness.fork()
+if pid == 0:
+    groups = [0, 9, 10, 12345, 1000000000]
+    os.setgroups(groups)
+    os.execv(sys.executable, [sys.executable, "-c", "import os; os._exit(os.getgroups() != %r)" % groups])
+ok(os.waitpid(pid, 0)[1] == 0, "exec preserves single- and multi-digit supplementary groups")
 
 r, w = os.pipe()
 pid = harness.fork()

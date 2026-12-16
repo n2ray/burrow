@@ -36,8 +36,22 @@ static char* put(char* at, char* end, const char* s) {
     return at + n + 1;
 }
 
-static char* put_number(char* at, char* end, unsigned long value) {
+/* Keep the bounds checks out of line: encode_config has many numeric fields. */
+static __attribute__((noinline)) char* put_number(char* at, char* end, unsigned long value) {
     if (!at) return 0;
+    /* Most ids, flags and binding types are one digit. Leave room for
+     * the separator and at least the final NUL, as put() does. */
+    if (value < 10) {
+        if (end - at < 3) return 0;
+        *at++ = '0' + value;
+        *at++ = SEP;
+        return at;
+    }
+    if (end - at >= 22) { /* up to 20 decimal digits */
+        at = format_unsigned(at, value);
+        *at++ = SEP;
+        return at;
+    }
     char digits[24];
     format_unsigned(digits, value);
     return put(at, end, digits);
@@ -114,11 +128,12 @@ static int take(const char** s, char* to, long size) {
 }
 
 static int take_number(const char** s, unsigned long* value) {
-    char digits[24];
-    if (!take(s, digits, sizeof(digits))) return 0;
-    const char* d = digits;
-    *value = parse_unsigned(&d);
-    return *d == 0 && d != digits;
+    /* Parse in place, keeping the same field width and delimiter checks. */
+    const char* start = *s;
+    *value = parse_unsigned(s);
+    if (*s == start || *s - start >= 24 || (**s && **s != SEP)) return 0;
+    if (**s == SEP) (*s)++;
+    return 1;
 }
 
 int decode_config(const char* s) {

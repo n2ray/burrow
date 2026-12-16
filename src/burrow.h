@@ -246,7 +246,6 @@ struct config {
     int group_count;
     char exe[PATH_MAX];      /* the guest program, as a guest path */
     char host_exe[PATH_MAX]; /* and as a host path */
-    char execfn[PATH_MAX + 32]; /* original spelling plus execveat's optional /dev/fd/N/ */
     char name[16];           /* its process name: the file execve() was given */
     uint16_t dns_port;       /* the app's DNS proxy on 127.0.0.1, 0 if none */
     char stats[512];         /* the statistics file (-s), a host path; empty if none */
@@ -257,6 +256,8 @@ struct config {
     long prog_fd;            /* the guest program's open file, which the loader maps, -1 if none */
     char hostname[65];       /* the guest's /etc/hostname at launch, uname()'s nodename; empty for the kernel's */
     int allow_app_ports;     /* a guest may connect to the app's own loopback servers (--allow-app-ports) */
+    /* Last so a short AT_EXECFN normally shares a page with the fields above. */
+    char execfn[PATH_MAX + 32]; /* original spelling plus execveat's optional /dev/fd/N/ */
 };
 
 extern struct config cfg;
@@ -335,7 +336,7 @@ long host_path(long dirfd, const char* path, int follow, char* host);
 long host_to_guest(const char* host, char* out, long size);
 void note_path(const char* host, const char* guest);
 long waiting(long nr, long a, long b, long c, long d, long e, long f);
-int open_waits(const char* host, long flags);
+long open_checked(long nr, const char* host, long flags, long a, long b);
 int guest_walked(const char* resolved_guest);
 /* Records this process's root after chroot(), for /proc/<pid>/root in other processes. */
 void record_root(void);
@@ -443,6 +444,7 @@ long shm_truncate(const char* host, int64_t length); /* truncate */
 int l2s_stat(const char* host, struct kstat* st);
 int l2s_statx(const char* host, long flags, long mask, struct kstatx* stx);
 uint32_t l2s_fd_count(long fd, uint64_t dev, uint64_t ino);
+void l2s_plain(const char* host, const struct kstat* st, uint64_t stamp);
 uint32_t l2s_followed_count(const char* host);
 long l2s_link(const char* old, const char* new, const struct kstat* st, int learn);
 int l2s_refused(const char* old, const char* new, struct kstat* st); /* st->dev nonzero if both paths were checked */
