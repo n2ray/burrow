@@ -1,5 +1,6 @@
 # Hard links across directories, removed in any order: nothing is left, and no listing shows what they are kept in.
 # Run once in a temporary directory of the rootfs and once in the home (a bound directory, where there is one).
+import errno
 import os
 import shutil
 import sys
@@ -14,8 +15,45 @@ def ok(cond, what):
     fails += not cond
 
 
+def failed_link(src, dst, expected):
+    try:
+        os.link(src, dst, follow_symlinks=False)
+    except OSError as e:
+        return e.errno == expected
+    return False
+
+
+def link_errors(d, where):
+    src, dst, peer = d + "/src-file", d + "/taken", d + "/peer"
+    os.symlink("missing", dst)
+    with open(src, "w") as f:
+        f.write("original")
+        f.flush()
+        # A failed emulation must not first move the file into a fresh chain.
+        before = os.fstat(f.fileno())
+        ok(failed_link(src, dst, errno.EEXIST) and os.readlink(dst) == "missing" and
+           failed_link(src, d + "/absent/file", errno.ENOENT) and
+           os.fstat(f.fileno()).st_ctime_ns == before.st_ctime_ns and os.stat(src).st_nlink == 1,
+           where + ": a failed link leaves the original inode untouched")
+    os.link(src, peer)
+    before = os.stat(src)
+    ok(failed_link(src, peer, errno.EEXIST) and os.stat(src).st_ctime_ns == before.st_ctime_ns and
+       os.stat(peer).st_nlink == 2 and open(peer).read() == "original",
+       where + ": a taken destination leaves an existing chain untouched")
+    os.unlink(src)
+    os.unlink(peer)
+    # Even a symlink with an internal-looking name can be an ordinary dangling link.
+    odd = d + "/.l2s.example.0002"
+    os.rename(dst, odd)
+    os.link(odd, peer, follow_symlinks=False)
+    os.unlink(odd)
+    ok(os.readlink(peer) == "missing", where + ": link -P keeps a dangling target verbatim")
+    os.unlink(peer)
+
+
 def tree(root, where):
     d = tempfile.mkdtemp(prefix="burrow-links.", dir=root)
+    link_errors(d, where)
     n = 300
     for sub in ("src", "b", "c"):
         os.mkdir(d + "/" + sub)

@@ -477,11 +477,16 @@ static long do_prctl(const uint64_t* x) {
 
 /* What an exec gives the new image: Linux computes it from the new ids and the bounding
  * set, since no file Burrow runs has file capabilities (cap_bprm_creds_from_file()). */
-static void exec_caps(void) {
-    int root = id(EUID) == 0 || id(RUID) == 0;
-    set_caps(CAP_PERMITTED, root ? CAP_ALL : 0);
-    set_caps(CAP_EFFECTIVE, id(EUID) == 0 ? CAP_ALL : 0);
-    cfg.securebits &= ~SECBIT_KEEP_CAPS;
+static void exec_credentials(struct exec_state* next, uint32_t mode) {
+    for (int i = 0; i < ID_COUNT; i++) next->ids[i] = id(i);
+    /* A set-id file the session owns shows as root's (fake_owner()). */
+    if (mode & S_ISUID) next->ids[EUID] = next->ids[SUID] = next->ids[FSUID] = 0;
+    if (mode & S_ISGID) next->ids[EGID] = next->ids[SGID] = next->ids[FSGID] = 0;
+    int root = next->ids[EUID] == 0 || next->ids[RUID] == 0;
+    next->caps[CAP_PERMITTED] = root ? CAP_ALL : 0;
+    next->caps[CAP_EFFECTIVE] = next->ids[EUID] == 0 ? CAP_ALL : 0;
+    next->caps[CAP_INHERITABLE] = caps(CAP_INHERITABLE);
+    next->securebits = cfg.securebits & ~SECBIT_KEEP_CAPS;
 }
 
 /* -- Signals ------------------------------------------------------------------------- */
@@ -843,6 +848,16 @@ static int made_up(const char* host) { return proc_file(host) >= 0 || netstat_fi
 
 /* Whether @path, seen from @dirfd, is one of the phone's cameras (/dev/videoN): its node, or -1. */
 static int video_node_of(long dirfd, const char* path) {
+    /* A camera always ends in a videoN component. Avoid resolving the
+     * descriptor or cwd again on an ordinary negative lookup. Leave any
+     * potentially relevant spelling to guest_absolute() and video_node(). */
+    if (path && *path && *path != '/') {
+        const char* last = path;
+        long i = 0;
+        for (; i < PATH_MAX && path[i]; ++i)
+            if (path[i] == '/') last = path + i + 1;
+        if (i == PATH_MAX || !starts_with(last, "video")) return -1;
+    }
     char guest[PATH_MAX];
     return guest_absolute(dirfd, path, guest) < 0 ? -1 : video_node(guest);
 }
@@ -1307,14 +1322,19 @@ static int shebang(char* head, long n, char** interpreter, char** argument) {
     return **interpreter != 0;
 }
 
-/* An execve() that fails leaves nothing behind: closes @fd and returns @r. */
-static long failed(long fd, long r) {
-    if (fd >= 0) sys(NR_close, fd, 0, 0, 0);
+/* The loader and an x86 interpreter take one file each across execve(). */
+static long failed(long prog_fd, long exec_fd, long r) {
+    if (prog_fd >= 0) sys(NR_close, prog_fd, 0, 0, 0);
+    if (exec_fd >= 0) sys(NR_close, exec_fd, 0, 0, 0);
     return r;
 }
 
 long emulate_execve(long dirfd, const char* path, char* const* argv, char* const* envp, long flags) {
-    char guest[PATH_MAX], host[PATH_MAX], resolved[PATH_MAX];
+    union {
+        char guest[PATH_MAX];
+        char* vector[PATH_MAX / sizeof(char*)];
+    } scratch;
+    char *guest = scratch.guest, host[PATH_MAX], resolved[PATH_MAX];
     char heads[4][256];
     /* argv's head after the scripts' interpreters: at each level the kernel
      * runs "interpreter [argument] file args[1..]". */
@@ -1343,38 +1363,34 @@ long emulate_execve(long dirfd, const char* path, char* const* argv, char* const
     name[l] = 0;
     uint32_t set_ids_mode = 0; /* S_ISUID (a file the session owns, see setuid_file()) and S_ISGID of the file
                                * itself: scripts' are ignored, as by Linux */
-    char x86_host[PATH_MAX]; /* an x86 program, run by cfg.x86 */
-    x86_host[0] = 0;
-    /* The program's file, kept open across the execve(): the loader maps it, so the
-     * ELF is opened and its header read once, not again in the new process. */
-    long prog_fd = -1;
+    long prog_fd = -1, exec_fd = -1;
     for (int depth = 0;; depth++) {
         struct kstat st;
         r = to_host(guest, !(flags & AT_SYMLINK_NOFOLLOW), host, resolved);
         if (r >= 0) r = sys(NR_newfstatat, AT_FDCWD, host, &st, 0);
         /* -x names an interpreter that is not installed (yet): as with none. */
-        if (r < 0) return x86_host[0] && r == -ENOENT ? failed(prog_fd, -ENOEXEC) : r;
-        if ((st.mode & S_IFMT) != S_IFREG) return failed(prog_fd, -EACCES);
+        if (r < 0) return failed(prog_fd, exec_fd, exec_fd >= 0 && r == -ENOENT ? -ENOEXEC : r);
+        if ((st.mode & S_IFMT) != S_IFREG) return failed(prog_fd, exec_fd, -EACCES);
         if (depth == 0) set_ids_mode = st.mode & (S_ISGID | (setuid_file(st.mode, st.uid) ? S_ISUID : 0));
         r = sys(NR_faccessat, AT_FDCWD, host, X_OK, 0);
-        if (r < 0) return failed(prog_fd, r);
+        if (r < 0) return failed(prog_fd, exec_fd, r);
         long fd = sys(NR_openat, AT_FDCWD, host, O_RDONLY, 0); /* no O_CLOEXEC: it crosses the execve() */
-        if (fd < 0) return failed(prog_fd, fd);
-        if (prog_fd >= 0) sys(NR_close, prog_fd, 0, 0, 0); /* a script's or x86 program's own file */
+        if (fd < 0) return failed(prog_fd, exec_fd, fd);
         prog_fd = fd;
         char* h = heads[depth];
         long n = sys(NR_pread64, fd, h, sizeof(heads[0]) - 1, 0);
-        if (n < 0) return failed(prog_fd, n);
+        if (n < 0) return failed(prog_fd, exec_fd, n);
         h[n] = 0;
         if (n >= 20 && h[0] == 0x7f && h[1] == 'E' && h[2] == 'L' && h[3] == 'F') {
             uint16_t machine = *(uint16_t*) (h + 18);
             if (h[4] == 2 /* ELFCLASS64 */ && machine == 183 /* EM_AARCH64 */) break;
             int x86 = (h[4] == 2 && machine == 62 /* EM_X86_64 */) || (h[4] == 1 && machine == 3 /* EM_386 */);
-            if (!x86 || !cfg.x86[0] || x86_host[0]) return failed(prog_fd, -ENOEXEC);
-            if (depth == 3) return failed(prog_fd, -ELOOP);
+            if (!x86 || !cfg.x86[0] || exec_fd >= 0) return failed(prog_fd, exec_fd, -ENOEXEC);
+            if (depth == 3) return failed(prog_fd, exec_fd, -ELOOP);
             /* As binfmt_misc with flags "POC" (FEX's): "interpreter file argv[0] args[1..]",
              * the file open in AT_EXECFD, the file's set-ids. */
-            copy(x86_host, sizeof(x86_host), host);
+            exec_fd = prog_fd;
+            prog_fd = -1;
             memmove(head + 2, head, head_count * sizeof(*head));
             head[0] = cfg.x86;
             head[1] = file;
@@ -1382,12 +1398,16 @@ long emulate_execve(long dirfd, const char* path, char* const* argv, char* const
             file = cfg.x86;
             flags &= ~AT_SYMLINK_NOFOLLOW;
             r = guest_absolute(AT_FDCWD, cfg.x86, guest);
-            if (r < 0) return failed(prog_fd, r);
+            if (r < 0) return failed(prog_fd, exec_fd, r);
             continue;
         }
         char *interpreter, *argument;
-        if (!shebang(h, n, &interpreter, &argument)) return failed(prog_fd, -ENOEXEC);
-        if (depth == 3) return failed(prog_fd, -ELOOP);
+        if (!shebang(h, n, &interpreter, &argument)) return failed(prog_fd, exec_fd, -ENOEXEC);
+        if (depth == 3) return failed(prog_fd, exec_fd, -ELOOP);
+        /* Only the script's name and shebang survive resolution. Free its slot
+         * before opening the interpreter, including when -x itself is a script. */
+        sys(NR_close, prog_fd, 0, 0, 0);
+        prog_fd = -1;
         const char* rest[12];
         int rest_count = head_count - 1;
         memcpy(rest, head + 1, rest_count * sizeof(*rest));
@@ -1400,7 +1420,7 @@ long emulate_execve(long dirfd, const char* path, char* const* argv, char* const
         file = interpreter;
         flags &= ~AT_SYMLINK_NOFOLLOW;
         r = guest_absolute(AT_FDCWD, interpreter, guest);
-        if (r < 0) return failed(prog_fd, r);
+        if (r < 0) return failed(prog_fd, exec_fd, r);
         set_ids_mode = 0;
     }
 
@@ -1408,40 +1428,30 @@ long emulate_execve(long dirfd, const char* path, char* const* argv, char* const
     while (argv != 0 && argv[argc] != 0) argc++;
     while (envp != 0 && envp[envc] != 0) envc++;
 
+    struct exec_state next = {.exe = resolved, .host_exe = host, .name = name, .prog_fd = prog_fd, .exec_fd = exec_fd};
+    exec_credentials(&next, set_ids_mode);
+
+    /* Most argv/envp pointer vectors and the BURROW variable fit in the
+     * scratch space used for the path above. Retain the full mmap fallback
+     * for large environments and sessions with hundreds of bindings. */
     long words = head_count + argc + envc + 3;
-    /* the paths, the bindings, and the numbers: the ids, the capabilities, the counters */
-    long state_size = 3 * PATH_MAX + MAX_BINDS * 800 + 160;
-    long size = words * 8 + state_size;
-    char** block = map(size);
-    if (block == 0) return failed(prog_fd, -ENOMEM);
+    long bytes = words * (long) sizeof(char*);
+    long size = bytes + 3 * PATH_MAX + MAX_BINDS * 800 + 160;
+    char** block = scratch.vector;
+    r = -E2BIG;
+    if (bytes + 7 < PATH_MAX)
+        r = encode_config((char*) block + bytes + 7, PATH_MAX - bytes - 7, &next);
+    if (r == -E2BIG) {
+        block = map(size);
+        if (!block) return failed(prog_fd, exec_fd, -ENOMEM);
+        r = encode_config((char*) block + bytes + 7, size - bytes - 7, &next);
+    }
+    if (r < 0) {
+        if (block != scratch.vector) sys(NR_munmap, block, size, 0, 0);
+        return failed(prog_fd, exec_fd, r);
+    }
     char* state = (char*) (block + words);
     memcpy(state, "BURROW=", 7);
-    /* Set-user-ID and set-group-ID programs (sudo, su, Chromium's sandbox
-     * helper): the file is the app's and shows as root's (fake_owner()), so it
-     * takes root's ids. The old ids and capabilities come back if the execve()
-     * fails. */
-    uint32_t old_ids[ID_COUNT];
-    uint64_t old_caps[CAP_SET_COUNT];
-    uint32_t old_securebits = cfg.securebits;
-    for (int i = 0; i < ID_COUNT; i++) old_ids[i] = id(i);
-    for (int i = 0; i < CAP_SET_COUNT; i++) old_caps[i] = caps(i);
-    if (set_ids_mode & S_ISUID) set_id(EUID, 0), set_id(SUID, 0), set_id(FSUID, 0);
-    if (set_ids_mode & S_ISGID) set_id(EGID, 0), set_id(SGID, 0), set_id(FSGID, 0);
-    exec_caps();
-    long exec_fd = x86_host[0] ? sys(NR_openat, AT_FDCWD, x86_host, O_RDONLY, 0) : -1;
-    cfg.exec_fd = exec_fd;
-    cfg.prog_fd = prog_fd;
-    r = x86_host[0] && exec_fd < 0 ? exec_fd : encode_config(state + 7, state_size - 7, resolved, host, name);
-    cfg.exec_fd = -1;
-    cfg.prog_fd = -1;
-    for (int i = 0; i < ID_COUNT; i++) set_id(i, old_ids[i]);
-    for (int i = 0; i < CAP_SET_COUNT; i++) set_caps(i, old_caps[i]);
-    cfg.securebits = old_securebits;
-    if (r < 0) {
-        if (x86_host[0] && exec_fd >= 0) sys(NR_close, exec_fd, 0, 0, 0);
-        sys(NR_munmap, block, size, 0, 0);
-        return failed(prog_fd, r);
-    }
     char** new_argv = block;
     long a = 0;
     for (int i = 0; i < head_count; i++)
@@ -1455,9 +1465,8 @@ long emulate_execve(long dirfd, const char* path, char* const* argv, char* const
     new_envp[e++] = state;
     new_envp[e] = 0;
     r = sys(NR_execve, cfg.self, new_argv, new_envp, 0);
-    if (x86_host[0]) sys(NR_close, exec_fd, 0, 0, 0);
-    sys(NR_munmap, block, size, 0, 0);
-    return failed(prog_fd, r);
+    if (block != scratch.vector) sys(NR_munmap, block, size, 0, 0);
+    return failed(prog_fd, exec_fd, r);
 }
 
 /* openat()/openat2() of @host; @a and @b are the call's third and fourth
@@ -2220,9 +2229,7 @@ static long emulate(long nr, const uint64_t* x) {
             if (r == 0) l2s_granted();
             if (r != -EACCES && r != -EPERM) return r;
         }
-        long kernel = skip ? -EPERM : r;
-        r = l2s_link(from, to, skip ? &known : 0);
-        if (kernel == -EPERM && !skip && r == 0) l2s_refusal(from);
+        r = l2s_link(from, to, known.dev ? &known : 0, !skip && r == -EPERM);
         if (r != -EACCES) return r;
         /* Root links in read-only directories (dpkg's backup link of a file it replaces): the
          * faked link renames the file and adds symlinks beside it and at @to. */
@@ -2230,7 +2237,7 @@ static long emulate(long nr, const uint64_t* x) {
         uint32_t from_mode, to_mode;
         int from_unlocked = unlock_dir(from, from_dir, &from_mode);
         int to_unlocked = unlock_dir(to, to_dir, &to_mode);
-        if (from_unlocked || to_unlocked) r = l2s_link(from, to, 0);
+        if (from_unlocked || to_unlocked) r = l2s_link(from, to, 0, 0);
         if (to_unlocked) relock_dir(to_dir, to_mode);
         if (from_unlocked) relock_dir(from_dir, from_mode);
         return r;
@@ -2468,9 +2475,31 @@ static int stack_slot(void) {
 
 void stats_step(int step, uint64_t start) {
     if (stats == 0) return;
+    uint64_t elapsed = ticks() - start;
+    if (step == STATS_LEAF) { /* a subset of walks, including the initial probe */
+        __atomic_fetch_add(&stats->count[step], 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&stats->total[step], elapsed, __ATOMIC_RELAXED);
+        step = STATS_WALK;
+    }
     if (step == STATS_WALK) walked[stack_slot()] = 1;
     __atomic_fetch_add(&stats->count[step], 1, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&stats->total[step], ticks() - start, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&stats->total[step], elapsed, __ATOMIC_RELAXED);
+}
+
+static void peak(uint64_t* value, uint64_t sample) {
+    uint64_t old = __atomic_load_n(value, __ATOMIC_RELAXED);
+    while (old < sample && !__atomic_compare_exchange_n(value, &old, sample, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+
+void stats_shm(int growth, uint64_t start, uint64_t entries) {
+    if (!stats) return;
+    int step = growth ? STATS_SHM_GROW : STATS_SHM_SPACE;
+    uint64_t elapsed = ticks() - start;
+    __atomic_fetch_add(&stats->count[step], 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&stats->total[step], elapsed, __ATOMIC_RELAXED);
+    /* A reserved slot with count zero keeps older readers and the ring layout intact. */
+    peak(&stats->total[STATS_SHM_PEAK], elapsed);
+    peak(&stats->emulated[STATS_SHM_PEAK], entries);
 }
 
 static void count(const struct ksiginfo* info, uint64_t* sums, uint64_t start) {

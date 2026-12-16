@@ -11,3 +11,17 @@ top=$(python3 "$(dirname "$0")/../tools/stats.py" $s.a $s --paths 3 | sed -n '/^
 echo "$top"
 case $top in *"/tmp/link/d/f") ;; *) echo "FAIL: /tmp/link/d/f is not on top"; exit 1;; esac
 python3 "$(dirname "$0")/../tools/stats.py" $s >/dev/null  # the plain output still works
+
+shm=$(mktemp -d)
+trap 'rm -f "$s" "$s.a" "$shm/probe"; rmdir "$shm"' EXIT
+"$burrow" -r "$root" -b /dev -b /proc -b "$shm:/dev/shm" -s "$s" -- /usr/bin/python3 -B -c '
+import os
+with open("/dev/shm/probe", "wb") as f:
+    f.truncate(4096)
+    os.statvfs("/dev/shm")
+'
+report=$(python3 "$(dirname "$0")/../tools/stats.py" "$s" 512)
+grep -F '(shm growth scan)' <<<"$report"
+grep -F '(shm space scan)' <<<"$report"
+grep -F 'shm scan peaks: entries=1 ' <<<"$report"
+if python3 "$(dirname "$0")/../tools/stats.py" "$s.a" "$s" 512 | grep -q 'shm scan peaks'; then exit 1; fi

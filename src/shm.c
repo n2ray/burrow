@@ -86,8 +86,8 @@ int shm_setup(void) {
 /* What the directory holds: the sizes of its files, as a tmpfs counts the pages of what it keeps. A file's
  * allocated blocks are not it -- a ftruncate() to 4 GiB on a host filesystem leaves none until written, and
  * it is the size that a program then maps and touches. */
-static uint64_t held(void) {
-    uint64_t total = 0;
+static uint64_t held(uint64_t limit) {
+    uint64_t total = 0, seen = 0, start = stats_start();
     long at = sys(NR_openat, AT_FDCWD, dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
     if (at < 0) return 0;
     char entries[2048];
@@ -97,10 +97,17 @@ static uint64_t held(void) {
             const char* name = entries + i + 19;
             struct kstat st;
             if (name[0] == '.' && (name[1] == 0 || (name[1] == '.' && name[2] == 0))) continue;
-            if (sys(NR_newfstatat, at, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && st.size > 0)
+            seen++;
+            if (sys(NR_newfstatat, at, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && st.size > 0) {
                 total += ((uint64_t) st.size + 4095) & ~4095ull;
+                /* Once a growth cannot fit, or free space is zero, later
+                 * entries cannot affect this answer. Never cache the sum. */
+                if (total > limit) goto done;
+            }
         }
+done:
     sys(NR_close, at, 0, 0, 0);
+    if (start) stats_shm(limit < cap, start, seen);
     return total;
 }
 
@@ -114,8 +121,9 @@ static int is_shm(long fd) {
 /* Weighs @grow more bytes: 0 if the cap leaves room, -ENOSPC if not. */
 static long take(int64_t grow) {
     if (grow <= 0) return 0;
-    uint64_t used = held();
-    return used + (uint64_t) grow <= cap ? 0 : -ENOSPC;
+    if ((uint64_t) grow > cap) return -ENOSPC;
+    uint64_t limit = cap - (uint64_t) grow;
+    return held(limit) <= limit ? 0 : -ENOSPC;
 }
 
 /* statfs()/fstatfs() of a path in the directory: the cap, less what the directory holds. 1 when @host is
@@ -125,7 +133,7 @@ int shm_statfs(const char* host, void* buf) {
     if (!cap || !under(host)) return 0;
     struct kstatfs* f = buf;
     uint64_t frsize = f->frsize > 0 ? (uint64_t) f->frsize : f->bsize > 0 ? (uint64_t) f->bsize : 4096;
-    uint64_t used = held();
+    uint64_t used = held(cap);
     if (used > cap) used = cap;
     f->blocks = cap / frsize;
     f->bfree = f->bavail = (cap - used) / frsize;

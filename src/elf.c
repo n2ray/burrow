@@ -50,14 +50,26 @@ static int is_error(long r) { return r < 0 && r > -4096; }
 
 /* Maps the ELF file @fd; its PT_INTERP into @interp (guest path) if any. */
 static void map_elf_fd(long fd, const char* host, struct image* out, char* interp) {
-    struct ehdr eh;
-    struct phdr ph[64];
-    if (sys(NR_pread64, fd, &eh, sizeof(eh), 0) != sizeof(eh) || eh.ident[0] != 0x7f || eh.ident[1] != 'E' ||
-        eh.ident[4] != 2 || eh.machine != 183 || (eh.type != ET_EXEC && eh.type != ET_DYN) ||
-        eh.phentsize != sizeof(struct phdr) || eh.phnum == 0 || eh.phnum > 64)
+    /* The ELF header, program headers and interpreter name normally all
+     * fit in the first KiB. Read from the same fd at the specified offsets
+     * when the file is laid out differently or the first read was short. */
+    struct elf_prefix {
+        struct ehdr eh;
+        struct phdr ph[64];
+    } first;
+    long n = sys(NR_pread64, fd, &first, 1024, 0);
+    if (n < (long) sizeof(first.eh)) die("not an arm64 ELF program: ", host);
+    struct ehdr eh = first.eh;
+    if (eh.ident[0] != 0x7f || eh.ident[1] != 'E' || eh.ident[4] != 2 || eh.machine != 183 ||
+        (eh.type != ET_EXEC && eh.type != ET_DYN) || eh.phentsize != sizeof(struct phdr) ||
+        eh.phnum == 0 || eh.phnum > 64)
         die("not an arm64 ELF program: ", host);
+    struct phdr* ph = first.ph;
     long size = eh.phnum * (long) sizeof(struct phdr);
-    if (sys(NR_pread64, fd, ph, size, eh.phoff) != size) die("cannot read ", host);
+    if (eh.phoff != offsetof(struct elf_prefix, ph) || n < (long) offsetof(struct elf_prefix, ph) + size) {
+        if (sys(NR_pread64, fd, ph, size, eh.phoff) != size) die("cannot read ", host);
+        n = 0; /* The fallback replaced the prefetched bytes. */
+    }
 
     uint64_t low = ~0ull, high = 0;
     for (int i = 0; i < eh.phnum; i++) {
@@ -78,8 +90,10 @@ static void map_elf_fd(long fd, const char* host, struct image* out, char* inter
     for (int i = 0; i < eh.phnum; i++) {
         const struct phdr* p = &ph[i];
         if (p->type == PT_INTERP && interp) {
-            if (p->filesz == 0 || p->filesz >= PATH_MAX ||
-                sys(NR_pread64, fd, interp, p->filesz, p->offset) != (long) p->filesz)
+            if (p->filesz == 0 || p->filesz >= PATH_MAX) die("bad interpreter in ", host);
+            if (p->offset < (uint64_t) n && p->filesz <= (uint64_t) n - p->offset)
+                memcpy(interp, (const char*) &first + p->offset, p->filesz);
+            else if (sys(NR_pread64, fd, interp, p->filesz, p->offset) != (long) p->filesz)
                 die("bad interpreter in ", host);
             interp[p->filesz] = 0;
         }

@@ -162,8 +162,11 @@ burrow -r ROOTFS [-b HOST[:GUEST]]... [-B HOST[:GUEST]]... [-k GUEST]... [-w GUE
   (bwrap's sandboxes): a driver outside the sandbox's tree and the host directories it loads from.
 - `-w GUEST_DIR`: the working directory (`/` by default).
 - `-d DNS_PORT`: send DNS queries to 127.0.0.53 to `127.0.0.1:DNS_PORT`.
-- `-s STATS_FILE`: count the traps and the handler's time per syscall, for all
-  the guest's processes; `tools/stats.py STATS_FILE` prints them.
+- `-s STATS_FILE` counts traps and handler time per syscall across guest processes.
+  `tools/stats.py STATS_FILE` also reports how often a walk reused the parent check
+  for its final symlink (included in path walks), and separates shared memory
+  growth scans from free space queries. The peak number of entries visited and
+  longest scan are independent maxima for the whole file, omitted in snapshot diffs.
 - `-x X86_INTERPRETER`: run x86 and x86-64 programs with this guest program,
   as binfmt_misc with flags `POC` would (FEX: `-x /usr/bin/FEX`).
 - `--shm-cap BYTES`: what `/dev/shm` (when it is bound) may hold; half the RAM, at most 4 GiB, by default.

@@ -61,39 +61,44 @@ static long store_of(const char* host, char* store) {
     return n;
 }
 
-static const char* base_name(const char* p) {
-    const char* b = p;
-    for (; *p; p++)
-        if (*p == '/') b = p + 1;
-    return b;
+static const char* base_name(const char* p, long n) {
+    while (n && p[n - 1] != '/') n--;
+    return p + n;
+}
+
+static int target_name(const char* t, long n) {
+    return t[0] == '/' && starts_with(base_name(t, n), PREFIX);
 }
 
 int l2s_target(const char* t) {
-    return t[0] == '/' && starts_with(base_name(t), PREFIX);
+    return t[0] == '/' && target_name(t, length_of(t));
+}
+
+/* readlinkat already supplied the length. Only inspect the last component. */
+static long resolve_target(const char* intermediate, long size, char* final) {
+    if (size <= 0 || !target_name(intermediate, size)) return 0;
+    long n = read_link(intermediate, final);
+    return n > 5 && final[n - 5] == '.' ? n : 0;
 }
 
 /* The intermediate and file of the faked hard link @host, if it is one. */
-static int resolve_link(const char* host, char* intermediate, char* final) {
-    if (read_link(host, intermediate) <= 0 || !l2s_target(intermediate)) return 0;
-    long n = read_link(intermediate, final);
-    return n > 5 && final[n - 5] == '.';
+static long resolve_link(const char* host, char* intermediate, char* final) {
+    return resolve_target(intermediate, read_link(host, intermediate), final);
 }
 
-static long count_of(const char* final) {
-    const char* digits = final + length_of(final) - 4;
+static long count_of(const char* final, long n) {
+    const char* digits = final + n - 4;
     return (long) parse_unsigned(&digits);
 }
 
-/* @final with its count set to @count, into @out. */
-static void with_count(const char* final, long count, char* out) {
-    long n = length_of(final);
-    memcpy(out, final, n + 1);
+static void put_count(char* out, long n, long count) {
     for (int i = 1; i <= 4; i++, count /= 10) out[n - i] = (char) ('0' + count % 10);
+    out[n] = 0;
 }
 
 int l2s_file(const char* host, char* final) {
     char intermediate[PATH_MAX];
-    return resolve_link(host, intermediate, final);
+    return resolve_link(host, intermediate, final) != 0;
 }
 
 /* Whether @dirfd is a directory with a store in it: the rootfs's root, or that of a binding with one (store_of()). */
@@ -130,7 +135,7 @@ long l2s_dirents(long dirfd, char* buf, long size) {
         long n = sys(NR_readlinkat, dirfd, (long) (buf + at + 19), (long) target, PATH_MAX - 1);
         if (n <= 5) continue;
         target[n] = 0;
-        if (l2s_target(target) && target[n - 5] != '.') *type = 8 /* DT_REG */;
+        if (target[n - 5] != '.' && target_name(target, n)) *type = 8 /* DT_REG */;
     }
     return size;
 }
@@ -138,41 +143,44 @@ long l2s_dirents(long dirfd, char* buf, long size) {
 /* The chain whose intermediate or file @host is, which readdir shows: a copy
  * of the directory with hard links (pressure-vessel's) links them as files,
  * and making one a link of its own would break the chain. */
-static int resolve_member(const char* host, char* intermediate, char* final) {
-    long n = length_of(host);
+static long resolve_member(const char* host, long n, const char* target, long m, char* intermediate, char* final) {
     struct kstat st;
-    if (!starts_with(base_name(host), PREFIX) || n + 1 > PATH_MAX) return 0;
-    long m = read_link(host, final);
-    if (m > 5 && l2s_target(final) && final[m - 5] == '.') { /* the intermediate */
+    if (n + 1 > PATH_MAX || !starts_with(base_name(host, n), PREFIX)) return 0;
+    if (m > 5 && target[m - 5] == '.' && target_name(target, m)) {
+        /* The intermediate: use the target already read by l2s_link. */
+        if (sys(NR_newfstatat, AT_FDCWD, target, &st, AT_SYMLINK_NOFOLLOW) != 0 || (st.mode & S_IFMT) != S_IFREG)
+            return 0;
         memcpy(intermediate, host, n + 1);
-        return sys(NR_newfstatat, AT_FDCWD, final, &st, AT_SYMLINK_NOFOLLOW) == 0 && (st.mode & S_IFMT) == S_IFREG;
+        memcpy(final, target, m + 1);
+        return m;
     }
     if (n <= 5 || host[n - 5] != '.') return 0; /* the file: its intermediate is its name without the count */
     memcpy(intermediate, host, n - 5);
     intermediate[n - 5] = 0;
-    if (read_link(intermediate, final) != n || !same(final, host)) return 0;
-    return 1;
+    if (read_link(intermediate, final) != n || memcmp(final, host, n) != 0) return 0;
+    return n;
 }
 
 int l2s_stat(const char* host, struct kstat* st) {
     char intermediate[PATH_MAX], final[PATH_MAX];
-    if (!resolve_link(host, intermediate, final)) return 0;
+    long n = resolve_link(host, intermediate, final);
+    if (!n) return 0;
     if (sys(NR_newfstatat, AT_FDCWD, final, st, AT_SYMLINK_NOFOLLOW) < 0) return 0;
-    st->nlink = (uint32_t) count_of(final);
+    st->nlink = (uint32_t) count_of(final, n);
     return 1;
 }
 
 int l2s_statx(const char* host, long flags, long mask, struct kstatx* stx) {
     char intermediate[PATH_MAX], final[PATH_MAX];
-    if (!resolve_link(host, intermediate, final)) return 0;
+    long n = resolve_link(host, intermediate, final);
+    if (!n) return 0;
     if (sys6(NR_statx, AT_FDCWD, (long) final, flags | AT_SYMLINK_NOFOLLOW, mask, (long) stx, 0) < 0) return 0;
-    stx->nlink = (uint32_t) count_of(final);
+    stx->nlink = (uint32_t) count_of(final, n);
     return 1;
 }
 
 /* The note of the chain with @intermediate in a store, into @note; 0 if the name is too long. */
-static int note_of(const char* intermediate, char* note) {
-    long n = length_of(intermediate);
+static int note_of(const char* intermediate, long n, char* note) {
     if (n + (long) sizeof(".names") > PATH_MAX) return 0;
     memcpy(note, intermediate, n);
     memcpy(note + n, ".names", sizeof(".names"));
@@ -190,19 +198,20 @@ static int note_of(const char* intermediate, char* note) {
  * where the first name was (a clone's gc drops the clone's names, the
  * original's stay); not in the store's, whose links may be anywhere. */
 static int collapse(const char* host, const char* intermediate, const char* final) {
-    long dir_length = base_name(intermediate) - intermediate;
+    long size = length_of(intermediate);
+    long dir_length = base_name(intermediate, size) - intermediate;
     long tail = (long) sizeof("/" STORE "/") - 1;
     if (dir_length <= 1) return 0;
     if (dir_length >= tail && memcmp(intermediate + dir_length - tail, "/" STORE "/", tail) == 0) {
         /* In a store: the link left is one of the first two names, if they are still its. */
         char note[PATH_MAX], names[PATH_MAX], target[PATH_MAX];
-        if (!note_of(intermediate, note) || read_link(note, names) <= 0) return 0;
+        if (!note_of(intermediate, size, note) || read_link(note, names) <= 0) return 0;
         for (char* name = names; name != 0 && *name;) {
             char* end = name;
             while (*end && *end != '\n') end++;
             char* next = *end ? end + 1 : 0;
             *end = 0;
-            if (!same(name, host) && read_link(name, target) > 0 && same(target, intermediate)) {
+            if (!same(name, host) && read_link(name, target) == size && memcmp(target, intermediate, size) == 0) {
                 if (sys(NR_renameat, AT_FDCWD, final, AT_FDCWD, name) != 0) return 0;
                 sys(NR_unlinkat, AT_FDCWD, intermediate, 0, 0);
                 sys(NR_unlinkat, AT_FDCWD, note, 0, 0);
@@ -217,20 +226,23 @@ static int collapse(const char* host, const char* intermediate, const char* fina
     dir[dir_length - 1] = 0;
     long fd = sys(NR_openat, AT_FDCWD, dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
     if (fd < 0) return 0;
+    const char* going = base_name(host, length_of(host));
+    if (going - host != dir_length || memcmp(host, intermediate, dir_length) != 0) going = 0;
     int found = 0;
-    for (long size; found < 2 && (size = sys(NR_getdents64, fd, buf, sizeof(buf), 0)) > 0;) {
-        for (long at = 0; at < size; at += *(uint16_t*) (buf + at + 16)) {
+    for (long bytes; found < 2 && (bytes = sys(NR_getdents64, fd, buf, sizeof(buf), 0)) > 0;) {
+        for (long at = 0; at < bytes; at += *(uint16_t*) (buf + at + 16)) {
             const char* name = buf + at + 19;
             char type = buf[at + 18];
             if (type != 10 /* DT_LNK */ && type != 0 /* DT_UNKNOWN */) continue;
+            /* The two symlinks we just resolved cannot be the surviving peer. */
+            if (same(name, intermediate + dir_length) || (going && same(name, going))) continue;
             long n = sys(NR_readlinkat, fd, name, target, PATH_MAX - 1);
-            if (n <= 0) continue;
-            target[n] = 0;
-            if (!same(target, intermediate) || dir_length + length_of(name) >= PATH_MAX) continue;
+            if (n != size || memcmp(target, intermediate, size) != 0) continue;
+            long len = length_of(name);
+            if (dir_length + len >= PATH_MAX) continue;
             memcpy(target, intermediate, dir_length);
-            memcpy(target + dir_length, name, length_of(name) + 1);
-            if (same(target, host)) continue; /* the name going */
-            if (++found == 1) memcpy(other, target, length_of(target) + 1);
+            memcpy(target + dir_length, name, len + 1);
+            if (++found == 1) memcpy(other, target, dir_length + len + 1);
         }
     }
     sys(NR_close, fd, 0, 0, 0);
@@ -241,41 +253,43 @@ static int collapse(const char* host, const char* intermediate, const char* fina
 
 /* Drop the displaced name from a chain. rename looks it up before the
  * syscall, when the old destination still has a directory entry. */
-static long drop_link(const char* host, const char* intermediate, const char* final) {
+static long drop_link(const char* host, const char* intermediate, const char* final, long n) {
     char next[PATH_MAX];
-    long count = count_of(final) - 1;
+    long count = count_of(final, n) - 1;
     long r;
     if (count > 0) {
         if (count == 1 && collapse(host, intermediate, final)) return 0;
-        with_count(final, count, next);
+        memcpy(next, final, n - 4);
+        put_count(next, n, count);
         if ((r = sys(NR_renameat, AT_FDCWD, final, AT_FDCWD, next)) < 0) return r;
         sys(NR_unlinkat, AT_FDCWD, intermediate, 0, 0);
         if ((r = sys(NR_symlinkat, next, AT_FDCWD, intermediate, 0)) < 0) return r;
         return 0;
     }
     char note[PATH_MAX];
-    if (note_of(intermediate, note)) sys(NR_unlinkat, AT_FDCWD, note, 0, 0); /* none beside a file */
+    if (note_of(intermediate, length_of(intermediate), note)) sys(NR_unlinkat, AT_FDCWD, note, 0, 0);
     sys(NR_unlinkat, AT_FDCWD, intermediate, 0, 0);
     return sys(NR_unlinkat, AT_FDCWD, final, 0, 0);
 }
 
 long l2s_unlinked(const char* host) {
     char intermediate[PATH_MAX], final[PATH_MAX];
-    if (!resolve_link(host, intermediate, final)) return 0; /* readlink fails on anything but a symlink */
-    return drop_link(host, intermediate, final);
+    long n = resolve_link(host, intermediate, final);
+    if (!n) return 0; /* readlink fails on anything but a symlink */
+    return drop_link(host, intermediate, final, n);
 }
 
 long l2s_rename(const char* from, const char* to, long flags) {
     char intermediate[PATH_MAX], final[PATH_MAX];
     /* NOREPLACE cannot displace an existing entry; EXCHANGE keeps both. */
-    int replaces = !(flags & 3 /* RENAME_NOREPLACE | RENAME_EXCHANGE */) && resolve_link(to, intermediate, final);
-    if (replaces && flags == 0) {
+    long n = flags & 3 /* RENAME_NOREPLACE | RENAME_EXCHANGE */ ? 0 : resolve_link(to, intermediate, final);
+    if (n && flags == 0) {
         /* Two names for one guest inode: ordinary rename is a no-op. */
         char source[PATH_MAX];
         if (read_link(from, source) > 0 && same(source, intermediate)) return 0;
     }
     long r = rename_as_root(from, to, flags);
-    if (r == 0 && replaces) return drop_link(to, intermediate, final);
+    if (r == 0 && n) return drop_link(to, intermediate, final, n);
     return r;
 }
 
@@ -283,18 +297,18 @@ long l2s_rename(const char* from, const char* to, long flags) {
  * of the first @dir_length bytes of @dir. */
 static long new_chain(const char* old, const char* dir, long dir_length, const char* name, char* intermediate,
                       char* final) {
-    long n = dir_length + (long) sizeof(PREFIX) - 1 + length_of(name);
+    long len = length_of(name);
+    long n = dir_length + (long) sizeof(PREFIX) - 1 + len;
     if (n + 10 >= PATH_MAX) return -ENAMETOOLONG;
     memcpy(intermediate, dir, dir_length);
     memcpy(intermediate + dir_length, PREFIX, sizeof(PREFIX) - 1);
-    memcpy(intermediate + dir_length + sizeof(PREFIX) - 1, name, length_of(name));
+    memcpy(intermediate + dir_length + sizeof(PREFIX) - 1, name, len);
     /* The first free suffix: the intermediate is made, not probed for, so a taken one (EEXIST,
      * a dangling one too) is told by the one syscall. */
     long r;
     for (long suffix = 1;; suffix++) {
         if (suffix == 1000) return -EPERM;
-        memcpy(intermediate + n, "0000", 5);
-        with_count(intermediate, suffix, intermediate);
+        put_count(intermediate, n + 4, suffix);
         memcpy(final, intermediate, n + 4);
         memcpy(final + n + 4, ".0002", 6);
         if ((r = sys(NR_symlinkat, (long) final, AT_FDCWD, (long) intermediate, 0)) != -EEXIST) break;
@@ -322,36 +336,52 @@ static int is_refused(uint64_t dev) {
     return 0;
 }
 
-int l2s_refused(const char* old, const char* new, struct kstat* st) {
-    if (refused_dev[0] == 0) return 0; /* nothing learned: no extra syscall where links work */
+/* A refusal can precede lookup (e.g. seccomp). Do not build and then undo
+ * a chain for an existing name, a missing parent or a different device. */
+static long check_destination(const char* new, uint64_t dev) {
     char dir[PATH_MAX];
-    long n = length_of(new);
-    if (n >= PATH_MAX || sys(NR_newfstatat, AT_FDCWD, old, st, AT_SYMLINK_NOFOLLOW) != 0 || !is_refused(st->dev)) return 0;
     struct kstat to;
-    /* A name taken is EEXIST from the kernel, before it looks at permissions. */
-    if (sys(NR_newfstatat, AT_FDCWD, new, &to, AT_SYMLINK_NOFOLLOW) != -ENOENT) return 0;
-    memcpy(dir, new, n + 1);
-    while (n > 1 && dir[n - 1] != '/') n--;
-    dir[n > 1 ? n - 1 : 1] = 0;
-    return sys(NR_newfstatat, AT_FDCWD, dir, &to, 0) == 0 && to.dev == st->dev && ++refused_skips % 32 != 0;
+    long n = length_of(new);
+    if (n >= PATH_MAX) return -ENAMETOOLONG;
+    long r = sys(NR_newfstatat, AT_FDCWD, new, &to, AT_SYMLINK_NOFOLLOW);
+    if (r != -ENOENT) return r == 0 ? -EEXIST : r;
+    long base = base_name(new, n) - new;
+    long parent = base > 1 ? base - 1 : 1;
+    memcpy(dir, new, parent);
+    dir[parent] = 0;
+    r = sys(NR_newfstatat, AT_FDCWD, dir, &to, 0);
+    if (r < 0) return r;
+    return to.dev == dev ? 0 : -EXDEV;
 }
 
-void l2s_refusal(const char* old) {
-    struct kstat st;
-    if (sys(NR_newfstatat, AT_FDCWD, old, &st, AT_SYMLINK_NOFOLLOW) != 0 || st.dev == 0 || is_refused(st.dev)) return;
+int l2s_refused(const char* old, const char* new, struct kstat* st) {
+    /* A periodic kernel probe still has both checked paths available if it
+     * fails. With no check (including where links work), dev is the sentinel. */
+    if (refused_dev[0] && sys(NR_newfstatat, AT_FDCWD, old, st, AT_SYMLINK_NOFOLLOW) == 0 &&
+        st->dev && is_refused(st->dev) && check_destination(new, st->dev) == 0)
+        return ++refused_skips % 32 != 0;
+    st->dev = 0;
+    return 0;
+}
+
+/* The old name stayed on this device: either it was already a symlink,
+ * or renameat moved its inode within the filesystem and we replaced it
+ * in the same directory. No need to stat its replacement to learn this. */
+static void remember_refusal(uint64_t dev) {
+    if (dev == 0 || is_refused(dev)) return;
     for (int i = 0; i < REFUSED; i++)
         if (refused_dev[i] == 0) {
-            refused_dev[i] = st.dev;
+            refused_dev[i] = dev;
             return;
         }
-    refused_dev[refused_next++ % REFUSED] = st.dev;
+    refused_dev[refused_next++ % REFUSED] = dev;
 }
 
 void l2s_granted(void) {
     for (int i = 0; i < REFUSED; i++) refused_dev[i] = 0;
 }
 
-long l2s_link(const char* old, const char* new, const struct kstat* known) {
+long l2s_link(const char* old, const char* new, const struct kstat* known, int learn) {
     char intermediate[PATH_MAX], final[PATH_MAX], next[PATH_MAX];
     struct kstat own;
     int stored = 0;
@@ -359,16 +389,25 @@ long l2s_link(const char* old, const char* new, const struct kstat* known) {
     if (r < 0) return r;
     const struct kstat* st = known ? known : &own;
     if ((st->mode & S_IFMT) == S_IFDIR) return -EPERM;
-    if (((st->mode & S_IFMT) == S_IFLNK && resolve_link(old, intermediate, final)) ||
-        resolve_member(old, intermediate, final)) {
-        with_count(final, count_of(final) + 1, next);
+    if (!known && (r = check_destination(new, st->dev)) < 0) return r;
+    long o = length_of(old);
+    int symlink = (st->mode & S_IFMT) == S_IFLNK;
+    long m = symlink ? read_link(old, next) : 0;
+    if (m < 0) return -EIO;
+    long size = resolve_target(next, m, final);
+    if (size) memcpy(intermediate, next, m + 1);
+    else size = resolve_member(old, o, next, m, intermediate, final);
+    if (size) {
+        memcpy(next, final, size - 4);
+        put_count(next, size, count_of(final, size) + 1);
         if ((r = sys(NR_renameat, AT_FDCWD, final, AT_FDCWD, next)) < 0) return r;
         sys(NR_unlinkat, AT_FDCWD, intermediate, 0, 0);
         if ((r = sys(NR_symlinkat, next, AT_FDCWD, intermediate, 0)) < 0) return r;
-    } else if ((st->mode & S_IFMT) == S_IFLNK) {
+    } else if (symlink) {
         /* A link to a symlink is a symlink with its target: moved into the store, a relative one would break. */
-        if (read_link(old, next) < 0) return -EIO;
-        return sys(NR_symlinkat, next, AT_FDCWD, new, 0);
+        r = sys(NR_symlinkat, next, AT_FDCWD, new, 0);
+        if (learn && r == 0) remember_refusal(st->dev);
+        return r;
     } else {
         char store[PATH_MAX], ino[24];
         long n = store_of(old, store);
@@ -376,12 +415,16 @@ long l2s_link(const char* old, const char* new, const struct kstat* known) {
         r = -EXDEV; /* no store: beside it, below */
         if (n > 0) {
             r = new_chain(old, store, n, ino, intermediate, final);
-            if (r == -ENOENT && sys(NR_mkdirat, AT_FDCWD, store, 0700, 0) == 0)
-                r = new_chain(old, store, n, ino, intermediate, final);
+            if (r == -ENOENT) {
+                long made = sys(NR_mkdirat, AT_FDCWD, store, 0700, 0);
+                if (made == 0 || made == -EEXIST) r = new_chain(old, store, n, ino, intermediate, final);
+            }
             stored = r >= 0;
         }
-        if (r == -EXDEV || r == -ENOENT || r == -EACCES || r == -ENOTDIR)
-            r = new_chain(old, old, base_name(old) - old, base_name(old), intermediate, final);
+        if (r == -EXDEV || r == -ENOENT || r == -EACCES || r == -ENOTDIR) {
+            const char* name = base_name(old, o);
+            r = new_chain(old, old, name - old, name, intermediate, final);
+        }
         if (r < 0) return r;
         if ((r = sys(NR_symlinkat, intermediate, AT_FDCWD, old, 0)) < 0) {
             sys(NR_unlinkat, AT_FDCWD, intermediate, 0, 0);
@@ -394,13 +437,14 @@ long l2s_link(const char* old, const char* new, const struct kstat* known) {
     else if (stored) {
         /* The two names, for collapse(). Without the note the chain stays one, which works as well. */
         char note[PATH_MAX], names[PATH_MAX];
-        long o = length_of(old), w = length_of(new);
-        if (o + 1 + w < PATH_MAX && note_of(intermediate, note)) {
+        long w = length_of(new);
+        if (o + 1 + w < PATH_MAX && note_of(intermediate, length_of(intermediate), note)) {
             memcpy(names, old, o);
             names[o] = '\n';
             memcpy(names + o + 1, new, w + 1);
             sys(NR_symlinkat, names, AT_FDCWD, note, 0);
         }
     }
+    if (learn && r == 0) remember_refusal(st->dev);
     return r;
 }

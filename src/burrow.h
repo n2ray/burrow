@@ -315,8 +315,14 @@ __attribute__((noreturn)) void die(const char* a, const char* b);
 
 /* config.c */
 void set_root_alias(void);
-/* The state for a new program @exe (guest path), @host_exe, named @name. */
-long encode_config(char* to, long size, const char* exe, const char* host_exe, const char* name);
+/* Only the fields that change across exec. Keep the current image's cfg intact. */
+struct exec_state {
+    const char *exe, *host_exe, *name;
+    long prog_fd, exec_fd;
+    uint32_t ids[ID_COUNT], securebits;
+    uint64_t caps[CAP_SET_COUNT];
+};
+long encode_config(char* to, long size, const struct exec_state* next);
 int decode_config(const char* s);
 
 /* path.c */
@@ -370,9 +376,13 @@ long managed_exec_private(const uint64_t *args);
 long emulate_execve(long dirfd, const char* path, char* const* argv, char* const* envp, long flags);
 
 /* Statistics (-s): Burrow's own steps, counted past the syscalls. */
-enum { STATS_PROBE = 500, STATS_WALK = 501, STATS_OPEN = 502, STATS_CACHE = 503 };
+enum {
+    STATS_PROBE = 500, STATS_WALK, STATS_OPEN, STATS_CACHE, STATS_LEAF,
+    STATS_SHM_GROW, STATS_SHM_SPACE, STATS_SHM_PEAK
+};
 uint64_t stats_start(void);
 void stats_step(int step, uint64_t start);
+void stats_shm(int growth, uint64_t start, uint64_t entries);
 
 /* sysv.c */
 long emulate_sysv(long nr, const uint64_t* x);
@@ -419,9 +429,8 @@ long shm_truncate(const char* host, int64_t length); /* truncate */
 /* l2s.c */
 int l2s_stat(const char* host, struct kstat* st);
 int l2s_statx(const char* host, long flags, long mask, struct kstatx* stx);
-long l2s_link(const char* old, const char* new, const struct kstat* st);
-int l2s_refused(const char* old, const char* new, struct kstat* st);
-void l2s_refusal(const char* old);
+long l2s_link(const char* old, const char* new, const struct kstat* st, int learn);
+int l2s_refused(const char* old, const char* new, struct kstat* st); /* st->dev nonzero if both paths were checked */
 void l2s_granted(void);
 long rename_as_root(const char* from, const char* to, long flags);
 long l2s_rename(const char* from, const char* to, long flags);

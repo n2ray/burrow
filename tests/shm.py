@@ -56,6 +56,16 @@ check(abs(free - (CAP - CAP // 2)) <= 65536, "half the cap sized leaves half fre
 # The three calls that size shared memory stop at the cap: ENOSPC, as a full tmpfs answers.
 over = os.open(DIR + "/over", os.O_RDWR | os.O_CREAT, 0o600)
 try:
+    os.ftruncate(over, CAP + 1)
+    check(False, "a single request larger than the cap was allowed")
+except OSError as e:
+    check(e.errno == errno.ENOSPC and os.fstat(over).st_size == 0,
+          "an oversized request fails before growth and leaves the file empty")
+os.ftruncate(over, free)
+check(space()[1] == 0, "a growth exactly equal to the remaining space fits")
+os.ftruncate(over, 0)
+check(space()[1] == free, "shrinking restores the space for the next scan")
+try:
     os.ftruncate(over, CAP)
     check(False, "ftruncate past the cap was allowed")
 except OSError as e:

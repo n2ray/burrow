@@ -28,20 +28,22 @@ void set_root_alias(void) {
 }
 
 static char* put(char* at, char* end, const char* s) {
+    if (!at) return 0;
     long n = length_of(s);
-    if (at == 0 || at + n + 1 >= end) return 0;
+    if (n + 1 >= end - at) return 0;
     memcpy(at, s, n);
     at[n] = SEP;
     return at + n + 1;
 }
 
 static char* put_number(char* at, char* end, unsigned long value) {
+    if (!at) return 0;
     char digits[24];
     format_unsigned(digits, value);
     return put(at, end, digits);
 }
 
-long encode_config(char* to, long size, const char* exe, const char* host_exe, const char* name) {
+long encode_config(char* to, long size, const struct exec_state* next) {
     char* end = to + size;
     char* at = put(to, end, "13");
     at = put_number(at, end, cfg.kgsl_rdev);
@@ -49,19 +51,19 @@ long encode_config(char* to, long size, const char* exe, const char* host_exe, c
     at = put(at, end, cfg.self);
     at = put_number(at, end, cfg.real_uid);
     at = put_number(at, end, cfg.real_gid);
-    for (int i = 0; i < ID_COUNT; i++) at = put_number(at, end, __atomic_load_n(&cfg.ids[i], __ATOMIC_RELAXED));
-    for (int i = 0; i < CAP_SET_COUNT; i++) at = put_number(at, end, __atomic_load_n(&cfg.caps[i], __ATOMIC_RELAXED));
-    at = put_number(at, end, cfg.securebits);
-    at = put(at, end, exe);
-    at = put(at, end, host_exe);
-    at = put(at, end, name);
+    for (int i = 0; i < ID_COUNT; i++) at = put_number(at, end, next->ids[i]);
+    for (int i = 0; i < CAP_SET_COUNT; i++) at = put_number(at, end, next->caps[i]);
+    at = put_number(at, end, next->securebits);
+    at = put(at, end, next->exe);
+    at = put(at, end, next->host_exe);
+    at = put(at, end, next->name);
     at = put_number(at, end, cfg.dns_port);
     at = put(at, end, cfg.stats);
     at = put(at, end, cfg.ipc);
     at = put(at, end, cfg.x86);
     at = put_number(at, end, cfg.shm_cap);
-    at = put_number(at, end, (unsigned long) (cfg.exec_fd + 1));
-    at = put_number(at, end, (unsigned long) (cfg.prog_fd + 1));
+    at = put_number(at, end, (unsigned long) (next->exec_fd + 1));
+    at = put_number(at, end, (unsigned long) (next->prog_fd + 1));
     at = put(at, end, cfg.hostname);
     at = put_number(at, end, (unsigned long) cfg.allow_app_ports);
     at = put_number(at, end, (unsigned long) cfg.group_count);

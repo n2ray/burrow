@@ -101,11 +101,11 @@ ok(ino(d + "/a/b/g") == g_ino, "the directory is back: its names are its own aga
 # Another process replaces a *file* that is a path's last component with a symlink
 # to a guest path: a call that follows it must follow the guest's path, not the
 # host's reading of the same text.
-in_child(lambda: (os.unlink(d + "/a/b/f"), os.symlink(d + "/other/f", d + "/a/b/f")))
+in_child(lambda: (os.rename(d + "/a/b/f", d + "/saved"), os.symlink(d + "/other/f", d + "/a/b/f")))
 ok(ino(d + "/a/b/f") == other_f, "a file replaced by a symlink: stat sees the target")
 ok(stat.S_ISLNK(os.lstat(d + "/a/b/f").st_mode), "...lstat sees the symlink")
 ok(read(d + "/a/b/f") == "two", "...and it is followed as a guest path")
-in_child(lambda: (os.unlink(d + "/a/b/f"), open(d + "/a/b/f", "w").write("one")))
+in_child(os.replace, d + "/saved", d + "/a/b/f")
 ok(ino(d + "/a/b/f") == f_ino, "...and back to a file of its own")
 
 # A symlink repointed, and one made to dangle and back.
@@ -116,6 +116,61 @@ ok(ino(d + "/l1") == f_ino, "a symlink repointed by another process")
 in_child(lambda: (os.unlink(d + "/l1"), os.symlink(d + "/nope", d + "/l1")))
 ok(ino(d + "/l1") == "E2", "a symlink made to dangle")
 os.unlink(d + "/l1")
+
+# A final component on its own, first cold, then after a no-follow lookup
+# recorded its directory. A walk must read the current link text in both cases.
+leaf = d + "/a/leaf"
+os.symlink("../other/f", leaf)
+ok(read(leaf) == "two", "open through a relative leaf symlink")
+leaf_ino = lino(leaf)
+ok(ino(leaf) == other_f and read(leaf) == "two", "stat and open after lstat of the leaf")
+ok(error_of(lambda: os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW)) == errno.ELOOP,
+   "O_NOFOLLOW refuses the leaf")
+fd = os.open(leaf, os.O_PATH | os.O_NOFOLLOW)
+ok(os.fstat(fd).st_ino == leaf_ino, "O_PATH | O_NOFOLLOW opens the leaf itself")
+os.close(fd)
+os.symlink(d + "/a/b/g", d + "/next")
+os.symlink("../next", leaf + ".new")
+in_child(os.replace, leaf + ".new", leaf)
+ok(read(leaf) == "gee" and ino(leaf) == g_ino, "atomic replacement with a two-link chain")
+os.symlink("../other", leaf + ".new")
+in_child(os.replace, leaf + ".new", leaf)
+ok(ino(leaf + "/") == ino(d + "/other"), "a trailing slash follows a directory symlink")
+ok(read(leaf + "/f") == "two", "the former leaf is now a parent component")
+os.unlink(leaf)
+os.unlink(d + "/next")
+os.symlink("../other/new", leaf)
+ok(error_of(lambda: os.open(leaf, os.O_CREAT | os.O_EXCL | os.O_WRONLY)) == errno.EEXIST,
+   "O_EXCL refuses even a dangling symlink")
+ok(ino(d + "/other/new") == "E2", "O_EXCL did not create its target")
+fd = os.open(leaf, os.O_CREAT | os.O_WRONLY, 0o644)
+os.write(fd, b"created")
+os.close(fd)
+ok(read(d + "/other/new") == "created", "O_CREAT follows the dangling symlink")
+os.unlink(leaf)
+os.unlink(d + "/other/new")
+os.symlink("leaf", leaf)
+ok(error_of(lambda: os.stat(leaf)) == errno.ELOOP, "a leaf symlink loop reaches the walk limit")
+os.unlink(leaf)
+
+# Many filesystems give a burst of mutations the same ctime, and can even
+# reuse a symlink inode. Never assume that they will, or that they won't.
+rapid = d + "/rapid"
+leaf_ok = prefix_ok = True
+for _ in range(32):
+    with open(rapid, "w") as f:
+        f.write("old")
+    os.symlink(d + "/other/f", rapid + ".next")
+    leaf_ok &= read(rapid) == "old"
+    os.replace(rapid + ".next", rapid)
+    leaf_ok &= read(rapid) == "two"
+    os.unlink(rapid)
+    for subdir, value in (("a/b", "one"), ("other", "two")):
+        os.symlink(d + "/" + subdir, rapid)
+        prefix_ok &= read(rapid + "/f") == value
+        os.unlink(rapid)
+ok(leaf_ok, "a rapid file-to-symlink replacement invalidates the final component")
+ok(prefix_ok, "a rapid directory symlink replacement invalidates its cached target")
 
 # A directory removed and made again under the same name: another inode, another
 # content, and names that were not there before.
@@ -192,6 +247,8 @@ ok(libc.mount(d.encode() + b"/mp", d.encode() + b"/pt", None, MS_BIND, None) == 
 ok(ino(d + "/pt/x") == mp_x, "the bound file, through the binding")
 ok(ino(d + "/pt/x") == mp_x, "...and again")
 ok(ino(d + "/pt/y") == "E2", "...and what the binding covers is gone")
+os.symlink(d + "/other/f", d + "/mp/leaf")
+ok(read(d + "/pt/leaf") == "two", "a bound leaf symlink may point outside the binding")
 in_child(lambda: (os.unlink(d + "/mp/x"), open(d + "/mp/x", "w").write("after-after-after")))
 ok(os.stat(d + "/pt/x").st_size == len("after-after-after"), "a change made in the bound directory is seen")
 ok(libc.umount2(d.encode() + b"/pt", 0) == 0, "umount")

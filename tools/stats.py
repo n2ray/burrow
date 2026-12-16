@@ -21,7 +21,9 @@ import sys
 
 SYSCALLS = 512
 MAGIC = 0x31737473776F7262
-STEPS = {500: "(path probe)", 501: "(path walk)", 502: "(path direct open)", 503: "(path cache)"}
+STEPS = {500: "(path probe)", 501: "(path walk)", 502: "(path direct open)", 503: "(path cache)",
+         504: "(leaf shortcut)", 505: "(shm growth scan)", 506: "(shm space scan)"}
+SHM_PEAK = 507
 COUNTERS = 16 + 3 * 8 * SYSCALLS
 RING, SAMPLE = 1024, 128  # entries; bytes each: seq, nr, walk, ticks, path[104]
 
@@ -95,6 +97,8 @@ if paths is not None:
 traps = sum(count[:500])  # past 500: Burrow's own steps, inside the traps
 print("%d traps, %.1f ms in the handler (%.1f ms emulating)" %
       (traps, sum(total[:500]) * us / 1000, sum(emulated[:500]) * us / 1000))
+if len(files) == 1 and total[SHM_PEAK]:
+    print("shm scan peaks: entries=%d time=%.2f us" % (emulated[SHM_PEAK], total[SHM_PEAK] * us))
 print("%-18s %10s %10s %9s %9s" % ("syscall", "traps", "total ms", "us/trap", "emul us"))
 for i in sorted((i for i in range(SYSCALLS) if count[i]), key=lambda i: -total[i])[:top]:
     print("%-18s %10d %10.1f %9.2f %9.2f" % (label.get(i, str(i)), count[i], total[i] * us / 1000,

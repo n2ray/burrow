@@ -2,6 +2,7 @@
 import errno
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -53,6 +54,14 @@ ok(run(d + "/echo", "link") == "link\n", "a symlink to a program")
 ok(run("./script", "rel", cwd=d) == "./script rel\n", "a relative path")
 ok(run("sh", "-c", 'echo "$0"', "name") == "name\n", "argv[0]")
 
+# Exercise both ways to exceed the exec scratch space: the pointer vector
+# itself, or the state appended to a vector that leaves just a few bytes.
+args = [str(i) for i in range(600)]
+ok(run("/bin/echo", *args, env={}) == " ".join(args) + "\n", "large argv")
+env = {"K%d" % i: str(i) for i in range(505)}
+ok(sorted(run("/usr/bin/env", env=env).splitlines()) == sorted(k + "=" + v for k, v in env.items()),
+   "large envp leaves too little room for state")
+
 with open(d + "/plain", "w") as out:
     out.write("#!/bin/sh\n")
 ok(error_of(lambda: subprocess.run([d + "/plain"])) == errno.EACCES, "not executable: EACCES")
@@ -61,6 +70,42 @@ with open(d + "/junk", "w") as out:
     out.write("junk")
 os.chmod(d + "/junk", 0o755)
 ok(error_of(lambda: os.execv(d + "/junk", ["junk"])) == errno.ENOEXEC, "not a program: ENOEXEC")
+
+for interpreter, expected in (("missing", errno.ENOENT), ("plain", errno.EACCES)):
+    bad = d + "/bad-script"
+    with open(bad, "w") as out:
+        out.write("#!" + d + "/" + interpreter + "\n")
+    os.chmod(bad, 0o755)
+    before = set(os.listdir("/proc/self/fd"))
+    errors = [error_of(lambda: os.execv(bad, [bad])) for _ in range(8)]
+    ok(errors == [expected] * 8 and set(os.listdir("/proc/self/fd")) == before,
+       "failed script interpreter lookup releases the file: " + interpreter)
+
+# Put the interpreter string, then the program header table, beyond the
+# loader's first read. PT_PHDR still points at the mapped copy of the table.
+with open("/bin/echo", "rb") as src:
+    image = bytearray(src.read())
+phoff, = struct.unpack_from("<Q", image, 32)
+entsize, count = struct.unpack_from("<HH", image, 54)
+headers = {struct.unpack_from("<I", image, p)[0]: p for p in range(phoff, phoff + entsize * count, entsize)}
+os.mkdir(d + "/late")
+late = d + "/late/echo"
+if 3 in headers:  # PT_INTERP
+    offset, = struct.unpack_from("<Q", image, headers[3] + 8)
+    size, = struct.unpack_from("<Q", image, headers[3] + 32)
+    struct.pack_into("<Q", image, headers[3] + 8, len(image))
+    image.extend(image[offset:offset + size])
+    with open(late, "wb") as out:
+        out.write(image)
+    os.chmod(late, 0o755)
+    ok(run(late, "late") == "late\n", "PT_INTERP string after the first KiB")
+if 6 in headers:  # PT_PHDR
+    struct.pack_into("<Q", image, 32, len(image))
+    image.extend(image[phoff:phoff + entsize * count])
+    with open(late, "wb") as out:
+        out.write(image)
+    os.chmod(late, 0o755)
+    ok(run(late, "table") == "table\n", "program headers after the first KiB")
 
 # An x86-64 program goes to -x's interpreter; make check passes x86-interp.py.
 with open(d + "/x86", "wb") as out:
